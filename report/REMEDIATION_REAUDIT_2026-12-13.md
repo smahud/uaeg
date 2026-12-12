@@ -124,3 +124,29 @@ condition being the green GitHub Actions run on the pushed SHA (which the
 release gate now structurally requires for any release). Should that remote
 run fail, the correct status is NOT PRODUCTION READY until the failure is
 fixed and re-verified.
+
+---
+
+## Addendum — remote verification (final)
+
+Pushed commits on `main`:
+
+| Commit | Subject | Remote CI (run on that exact SHA) |
+|---|---|---|
+| `c05eb62` | fix(security): production-readiness re-audit remediation (R-01..R-08, deps, flaky matrix) | run 49023953372 — 6/9 jobs green; all three Python-matrix jobs failed on ONE test-isolation defect (the R-07 e2e env test's Popen fake lacked the context-manager protocol on systemd-cgroup runners, which locally have no `.service` cgroup) |
+| `1ad03ba` | fix(test): R-07 env test isolation on systemd-cgroup hosts | run **49025702441 — 9/9 required jobs completed+success**: Test (3.11), Test (3.12), Test (3.13), OS support (incl. Alpine + Rocky containers), ShellCheck, lint, deps-audit, upgrade-contract, installer |
+
+Release gate verification (live, against the real API): `python3
+release/verify_release_gate.py smahud/uaeg 1ad03ba…` → "release gate
+passed: 9/9 required jobs successful" (exit 0). A tag cut from this SHA
+would clear the R-08 gate; an untested SHA cannot.
+
+## Final decision
+
+**PRODUCTION READY** — with the standing, previously-documented accepted
+risks (BUG_FIX_REGISTER.md): the sync SQLite store, the un-run 24h soak,
+the deferred Let's Encrypt IP profile, and the privileged-execution threat
+model itself. No unresolved Critical/High finding remains; the complete
+local matrix (3.11/3.12/3.13) and the complete remote CI (all nine
+required jobs, container OS checks included) are green on the exact
+delivered SHA `1ad03ba`.
