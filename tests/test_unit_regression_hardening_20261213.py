@@ -726,7 +726,13 @@ async def test_c2_pty_terminate_bounded(job_env):
     # SIGHUP -> bounded poll -> SIGKILL -> bounded final reap, all bounded
     # (a plain blocking waitpid could pin a worker thread forever - C2).
     assert elapsed < 10, f"close() on a live session took {elapsed:.1f}s"
-    assert live_result["exit_code"] in (-1, 137, None)
+    # Killed children report their status through os.waitstatus_to_exitcode:
+    # SIGHUP -> -1, SIGKILL -> -9 (Python's documented signal convention,
+    # e.g. -9 observed when the SIGKILL lands before the grace poll), the
+    # shell-style 137 and None (unobserved reap) are the other legitimate
+    # outcomes of the bounded termination path. All are acceptable - the C2
+    # contract under test is the BOUND, not the exact signal.
+    assert live_result["exit_code"] in (-1, -9, 137, None)
 
 
 # ======================================================================

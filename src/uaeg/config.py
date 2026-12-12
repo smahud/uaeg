@@ -312,6 +312,41 @@ class Config:
         )
         return f"{scheme}://{url_host(self.public_host)}:{self.mcp.port}/mcp"
 
+    def health_probe_host(self) -> str:
+        """A CONCRETE host for probing the MCP listener (A1).
+
+        A connection test needs a concrete address, so wildcard binds are
+        probed over loopback: the IPv4 wildcard via 127.0.0.1, the IPv6
+        wildcard via ::1 (dual-stack `::` sockets accept v6 loopback, and
+        IPv6-only hosts have no 127.0.0.1). Status/doctor still DISPLAY the
+        configured bind - the probe host is never shown as the exposure.
+        """
+        bind = self.mcp.bind
+        if bind in ("0.0.0.0", "*", ""):
+            return "127.0.0.1"
+        if bind == "::":
+            return "::1"
+        return bind
+
+    def health_url(self, host: str | None = None) -> str:
+        """Single source of truth for the /healthz URL (A1).
+
+        `uaeg status` and `uaeg doctor` both construct the health-check
+        URL here - never inline - so IPv6 literals are bracketed, the
+        effective scheme follows the explicit UAEG_DEV_INSECURE_HTTP=1
+        development escape hatch (plain HTTP is otherwise never assumed)
+        and the port always comes from the effective runtime configuration.
+        Callers may pass an explicit probe ``host``; by default the
+        concrete probe host for the configured bind is used.
+        """
+        from .tlsutil import url_host
+
+        target = self.health_probe_host() if host is None else host
+        scheme = (
+            "http" if os.environ.get("UAEG_DEV_INSECURE_HTTP") == "1" else "https"
+        )
+        return f"{scheme}://{url_host(target)}:{self.mcp.port}/healthz"
+
     def with_updates(self, **changes: Any) -> "Config":
         return replace(self, **changes)
 

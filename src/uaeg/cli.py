@@ -386,8 +386,15 @@ def _service_state() -> str:
         return "unavailable (init system not reachable)"
 
 
-def _http_get_json(url: str, insecure_tls: bool = True, timeout: float = 4.0) -> dict | None:
-    ctx = ssl._create_unverified_context() if insecure_tls else None
+def _http_get_json(url: str, timeout: float = 4.0) -> dict | None:
+    # A1: the URL is ALWAYS built by Config.health_url() (single source of
+    # truth). The probe deliberately does not verify the certificate: it
+    # tests REACHABILITY of the health endpoint, not server identity -
+    # self-signed material cannot be CA-verified, and the TLS material
+    # itself is validated separately by the doctor certificate checks.
+    # Plain-HTTP URLs (the explicit development escape hatch only) need no
+    # TLS context at all.
+    ctx = ssl._create_unverified_context() if url.startswith("https://") else None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": f"uaeg/{__version__}"})
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
@@ -415,8 +422,11 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     print(f"UAEG v{__version__}")
     print(f"  service      : {_service_state()}")
-    bind = cfg.mcp.bind if cfg.mcp.bind not in ("0.0.0.0", "::") else "127.0.0.1"
-    listening = _port_listening(bind, cfg.mcp.port)
+    # A1: display the configured bind (the real exposure), but probe with
+    # the concrete loopback/wildcard-aware host and the health URL from the
+    # single source of truth (correct scheme, IPv6 bracketing).
+    probe = cfg.health_probe_host()
+    listening = _port_listening(probe, cfg.mcp.port)
     # A8: bracket IPv6 literals in displayed host:port endpoints.
     print(
         f"  MCP          : {_url_host(cfg.mcp.bind)}:{cfg.mcp.port} "
@@ -438,7 +448,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001 - status must never crash
         dash_auth = "unknown"
     print(f"  dash auth    : {dash_auth}")
-    health = _http_get_json(f"https://{bind}:{cfg.mcp.port}/healthz")
+    health = _http_get_json(cfg.health_url())
     if health:
         print(
             f"  health       : {health.get('status')} (v{health.get('version')}, "
@@ -462,12 +472,28 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if (listening and health) else 1
 
 
+def _restart_hint() -> str:
+    """Init-system-aware service restart advice (A4).
+
+    The CLI previously printed 'sudo systemctl restart uaeg' on every host -
+    misleading on Alpine/OpenRC systems (and on hosts with no service manager
+    at all). The advice now matches the DETECTED init system, mirroring
+    install.sh's own abstraction.
+    """
+    init = _detect_init_system()
+    if init == "systemd":
+        return "sudo systemctl restart uaeg"
+    if init == "openrc":
+        return "sudo rc-service uaeg restart"
+    return "restart your 'uaeg serve' process (no systemd/OpenRC on this host)"
+
+
 def _tls_fix_hint(cfg) -> str:
     """Actionable remediation per TLS mode (R-03: failures must say how to fix)."""
     if cfg.tls.mode == "self-signed":
         return (
             "the server validates and ROTATES a broken self-signed pair at "
-            "startup - restart the service (sudo systemctl restart uaeg) or "
+            f"startup - restart the service ({_restart_hint()}) or "
             "re-run install.sh; verify public_host afterwards"
         )
     if cfg.tls.mode == "certbot":
@@ -480,18 +506,56 @@ def _tls_fix_hint(cfg) -> str:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    checks: list[tuple[str, bool, str]] = []
+    # B3/B5 (enterprise program 2026-12-13): doctor supports a documented,
+    # versioned JSON schema (--json) for automation. In JSON mode stdout
+    # carries ONLY the JSON document (progress goes to stderr) so the output
+    # is pipeable; the human rendering is unchanged.
+    json_mode = bool(getattr(args, "json", False))
+    checks: list[dict] = []
+    notes: list[str] = []
 
     def check(name: str, ok: bool, detail: str = "") -> None:
-        checks.append((name, ok, detail))
+        checks.append({"name": name, "status": "PASS" if ok else "FAIL", "detail": detail})
+        if json_mode:
+            return
         mark = OK if ok else FAIL
         line = f"  [{mark}] {name}"
         if detail:
             line += f": {detail}"
         print(line)
 
-    print(f"UAEG doctor v{__version__}")
-    print("  host:", os.uname().nodename, "| user:", os.environ.get("USER") or os.getuid())
+    def note(msg: str) -> None:
+        notes.append(msg)
+        if not json_mode:
+            print(f"        ! {msg}")
+
+    def _emit_json(exit_code: int, extra: dict | None = None) -> int:
+        from datetime import datetime, timezone
+
+        payload: dict = {
+            "schema": "uaeg.doctor",
+            "schema_version": 1,
+            "version": __version__,
+            "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": os.uname().nodename,
+            "checks": checks,
+            "notes": notes,
+            "summary": {
+                "pass": sum(1 for c in checks if c["status"] == "PASS"),
+                "fail": sum(1 for c in checks if c["status"] == "FAIL"),
+                "warnings": len(notes),
+            },
+            "exit_code": exit_code,
+        }
+        if extra:
+            payload.update(extra)
+        # Machine-readable output contract: JSON on stdout, NOTHING else.
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if not json_mode:
+        print(f"UAEG doctor v{__version__}")
+        print("  host:", os.uname().nodename, "| user:", os.environ.get("USER") or os.getuid())
 
     # config
     try:
@@ -499,9 +563,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         check("config", True, str(paths.config_path()))
         warnings = cfg.validate()
         for w in warnings:
-            print(f"        ! {w}")
+            note(w)
     except ConfigError as exc:
         check("config", False, str(exc).splitlines()[0])
+        if json_mode:
+            return _emit_json(1)
         print("\nfix the configuration (uaeg config set / reinstall) and re-run uaeg doctor")
         return 1
 
@@ -545,21 +611,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # holder on the network can reach full shell execution (audit
     # 2026-11-10, finding F2: doctor used to print the probe address
     # 127.0.0.1 even for public wildcard binds, hiding the exposure).
-    probe = "127.0.0.1" if cfg.mcp.bind in ("0.0.0.0", "::", "*") else cfg.mcp.bind
+    # A1: probe host + health URL come from Config (wildcard-aware, IPv6
+    # bracketed, correct development-HTTP scheme).
+    probe = cfg.health_probe_host()
     mcp_detail = f"{cfg.mcp.bind}:{cfg.mcp.port}"
     if probe != cfg.mcp.bind:
         mcp_detail += f" (probed via {probe})"
     check("MCP listener", _port_listening(probe, cfg.mcp.port), mcp_detail)
     if cfg.mcp.bind in ("0.0.0.0", "::", "*"):
-        print(
-            "        ! MCP listener is bound to ALL interfaces (public): any "
-            "holder of a valid agent key can reach shell execution. Keep keys "
+        note(
+            "MCP listener is bound to ALL interfaces (public): any holder "
+            "of a valid agent key can reach shell execution. Keep keys "
             "secret and revoked keys are refused per request."
         )
     check("dashboard listener", _port_listening(cfg.dashboard.bind, cfg.dashboard.port),
           f"{cfg.dashboard.bind}:{cfg.dashboard.port}")
 
-    health = _http_get_json(f"https://{probe}:{cfg.mcp.port}/healthz")
+    health = _http_get_json(cfg.health_url())
     check("health endpoint", bool(health),
           f"status={health.get('status') if health else 'unreachable'}")
 
@@ -607,24 +675,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "(re-run install.sh for self-signed, or check tls.cert)",
             )
         else:
-            problems: list[str] = []
-            notes: list[str] = []
+            tls_problems: list[str] = []
+            tls_notes: list[str] = []
             if key_path and os.path.isfile(key_path):
                 if not tlsutil.key_matches_cert(cert_path, key_path):
-                    problems.append("the private key does not match the certificate")
+                    tls_problems.append("the private key does not match the certificate")
             if not tlsutil.certificate_covers_host(summary, cfg.public_host):
-                problems.append(
+                tls_problems.append(
                     f"the certificate does not cover the configured host "
                     f"{cfg.public_host!r} (SAN: "
                     f"{', '.join(summary.get('san') or []) or 'none'})"
                 )
             if tlsutil.expires_within(cert_path, 0):
-                problems.append(
+                tls_problems.append(
                     f"the certificate has EXPIRED "
                     f"(notAfter={summary.get('not_after')})"
                 )
             elif tlsutil.expires_within(cert_path, tlsutil.RENEWAL_WINDOW_DAYS * 86400):
-                notes.append(
+                tls_notes.append(
                     f"certificate expires within {tlsutil.RENEWAL_WINDOW_DAYS} "
                     f"days (notAfter={summary.get('not_after')}) - renew it"
                 )
@@ -632,7 +700,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if key_path and os.path.isfile(key_path):
                 mode = os.stat(key_path).st_mode & 0o777
                 if mode & 0o044:
-                    problems.append(
+                    tls_problems.append(
                         f"private key is readable beyond its owner "
                         f"(mode {oct(mode)[2:]}): {key_path}"
                     )
@@ -642,17 +710,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"{summary.get('not_after')}; SAN "
                 f"{', '.join(summary.get('san') or []) or 'none'}"
             )
-            if problems:
-                _tls_fail("; ".join(problems), _tls_fix_hint(cfg))
+            if tls_problems:
+                _tls_fail("; ".join(tls_problems), _tls_fix_hint(cfg))
             else:
                 check("TLS certificate", True, detail)
                 if cfg.tls.mode == "self-signed":
-                    print(
-                        "        ! self-signed: hosted MCP clients will NOT trust "
+                    note(
+                        "self-signed: hosted MCP clients will NOT trust "
                         "this certificate"
                     )
-                for note in notes:
-                    print(f"        ! {note}")
+                for tls_note in tls_notes:
+                    note(tls_note)
 
     # execution context
     if os.geteuid() == 0:
@@ -675,7 +743,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         pw_readable = True
     except dashauth.PasswordFileError as exc:
         pw_readable = False
-        print(f"        ! stored password file is unreadable: {exc}")
+        note(f"stored password file is unreadable: {exc}")
     except Exception:  # noqa: BLE001
         pw_readable = pw_ok
     if cfg.dashboard.bind in WILDCARD_BINDS:
@@ -716,11 +784,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except OSError as exc:
         check("disk space", False, f"cannot stat {paths.data_dir()}: {exc}")
 
+    if json_mode:
+        # B3: machine-readable diagnostics - the summary carries the
+        # self-signed advisory as a note rather than a check.
+        if db_ok and cfg.tls.mode == "self-signed":
+            note(
+                "functional, but agent connections from hosted platforms "
+                "will fail TLS validation. Install with a domain (certbot) "
+                "or trusted certificates."
+            )
+        return _emit_json(0 if not any(c["status"] == "FAIL" for c in checks) else 1)
+
     if db_ok and cfg.tls.mode == "self-signed":
         print()
         print("  summary: functional, but agent connections from hosted platforms will")
         print("  fail TLS validation. Install with a domain (certbot) or trusted certs.")
-    failed = [c for c in checks if not c[1]]
+    failed = [c for c in checks if c["status"] == "FAIL"]
     print()
     if failed:
         print(f"  {len(failed)} check(s) failed" + ("" if db_ok else " - see above"))
@@ -768,7 +847,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         for w in warnings:
             print(f"warning: {w}")
         print(f"saved {args.key} = {args.value}")
-        print("note: restart the service to apply: sudo systemctl restart uaeg")
+        print(f"note: restart the service to apply: {_restart_hint()}")
         return 0
     return 2
 
@@ -889,18 +968,96 @@ def cmd_db(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 # parser
 # ----------------------------------------------------------------------
+#: Shared argparse formatter: keep the hand-laid-out epilog texts intact.
+formatter = argparse.RawDescriptionHelpFormatter
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from . import opscli
+    from .exitcodes import EXIT_CODE_TABLE
+
+    exit_table = "\n".join(f"  {code:<3} {label}" for code, label in EXIT_CODE_TABLE)
+
     parser = argparse.ArgumentParser(
         prog="uaeg",
-        description="UAEG - Universal Agent Execution Gateway (MCP bridge to native VPS execution)",
+        description=(
+            "UAEG - Universal Agent Execution Gateway\n"
+            "MCP-over-HTTPS bridge from a hosted AI agent to native shell\n"
+            "execution, background jobs and persistent terminals on a Linux VPS.\n\n"
+            "Security posture: an authenticated agent receives unrestricted\n"
+            "root execution BY DESIGN (docs/SECURITY.md - the documented threat\n"
+            "model; advisory restricted paths are usage rules, NOT isolation).\n\n"
+            "Commands are documented in two layers: `uaeg --help` (this list)\n"
+            "and `uaeg <command> --help` (purpose, arguments, defaults, side\n"
+            "effects, permissions, exit codes, examples)."
+        ),
+        epilog=(
+            "quick reference:\n"
+            "  uaeg serve                    run the server in the foreground\n"
+            "  uaeg doctor [--json]          full diagnostics (PASS/FAIL + fixes)\n"
+            "  uaeg status                   service + endpoint status\n"
+            "  uaeg update [--check|--dry-run|--version V] [--yes]\n"
+            "                                verified safe upgrade (trusted chain)\n"
+            "  uaeg repair [--dry-run]       verified re-install of the current version\n"
+            "  uaeg rollback [--backup ID]   list recovery points / restore one\n"
+            "  uaeg service <action>         start|stop|restart|status|enable|disable\n"
+            "  uaeg generate / keys          create + administer agent keys\n"
+            "  uaeg jobs / sessions          inspect and control execution\n"
+            "  uaeg db backup|check         database maintenance\n"
+            "  uaeg config show|get|set     configuration management\n\n"
+            f"exit codes (operations commands; legacy commands keep 0/1/2):\n{exit_table}\n\n"
+            "documentation: docs/USAGE.md (CLI reference), docs/TLS.md\n"
+            "(certificates & keys), docs/TROUBLESHOOTING.md, docs/OS_SUPPORT.md\n"
+            "(Alpine/OpenRC), docs/SECURITY.md (threat model)."
+        ),
+        formatter_class=formatter,
     )
     parser.add_argument("--version", action="version", version=f"uaeg {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("serve", help="run the server in the foreground (used by systemd)")
+    p = sub.add_parser(
+        "serve",
+        help="run the server in the foreground (used by the service manager)",
+        description=(
+            "Run BOTH listeners in the foreground: the public HTTPS MCP endpoint\n"
+            "and the dashboard. This is the process the systemd/OpenRC unit\n"
+            "starts."
+        ),
+        epilog=(
+            "preconditions : a valid configuration exists (uaeg init / install.sh)\n"
+            "side effects  : opens the configured listeners; validates and (for\n"
+            "                self-signed) rotates TLS material at startup\n"
+            "permissions   : root for the intended full-execution behavior\n"
+            "exit codes    : 0 clean shutdown | 2 configuration error |\n"
+            "                1 a listener failed (supervised stop)\n"
+            "example       : sudo uaeg serve\n"
+            "dev note      : UAEG_DEV_INSECURE_HTTP=1 serves plain HTTP on\n"
+            "                loopback-only binds ONLY (local development)"
+        ),
+        formatter_class=formatter,
+    )
     p.set_defaults(func=cmd_serve)
 
-    p = sub.add_parser("init", help="write a default configuration file")
+    p = sub.add_parser(
+        "init",
+        help="write a default configuration file",
+        description=(
+            "Write a default configuration file when none exists. Use the\n"
+            "installer (install.sh) for a real installation; this is for\n"
+            "manual/dev setups."
+        ),
+        epilog=(
+            "arguments      : --host HOST   public host/IP stored in the config\n"
+            "                 --force       overwrite an existing file\n"
+            "defaults       : loopback dashboard, self-signed TLS, port 3902/3903\n"
+            "preconditions  : none\n"
+            "side effects   : writes the config file (UAEG_CONFIG overrides)\n"
+            "exit codes     : 0 written | 1 exists (use --force)\n"
+            "example        : uaeg init --host gw.example.com\n"
+            "next           : edit the file, then run: uaeg doctor"
+        ),
+        formatter_class=formatter,
+    )
     p.add_argument("--host", help="public host or IP for the default config")
     p.add_argument("--force", action="store_true", help="overwrite an existing config")
     p.set_defaults(func=cmd_init)
@@ -908,15 +1065,68 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "pass",
         help="set or change the dashboard login password (interactive)",
+        description=(
+            "Set or replace the dashboard login password. Stored as a salted\n"
+            "scrypt hash; takes effect immediately (no restart) and revokes\n"
+            "all existing dashboard sessions. The MCP agent keys are a\n"
+            "SEPARATE credential and are not affected."
+        ),
+        epilog=(
+            "preconditions  : run as root on the server (writes the password file)\n"
+            "side effects   : all dashboard sessions are revoked immediately\n"
+            "exit codes     : 0 set | 1 write failure | 130 cancelled\n"
+            "example        : sudo uaeg pass\n"
+            "public dashboards REQUIRE a password before they may start."
+        ),
+        formatter_class=formatter,
     ).set_defaults(func=cmd_pass)
 
-    p = sub.add_parser("generate", help="generate a new agent API key")
+    p = sub.add_parser(
+        "generate",
+        help="generate a new agent API key",
+        description=(
+            "Create a new agent API key. The secret is shown ONCE - store it\n"
+            "immediately (only a SHA-256 verifier is persisted)."
+        ),
+        epilog=(
+            "arguments      : --name NAME          display name (default: hostname)\n"
+            "                 --permissions MODE   all|restricted (default: all)\n"
+            "preconditions  : an initialized database (service or install)\n"
+            "side effects   : a new key authenticates IMMEDIATELY against /mcp;\n"
+            "                 'restricted' paths are ADVISORY rules, not isolation\n"
+            "permissions     : root (writes the database)\n"
+            "exit codes     : 0 created | 2 config missing (key still created)\n"
+            "example        : sudo uaeg generate --name \"Claude\"\n"
+            "connection     : Authorization: Bearer <secret> against\n"
+            "                 https://<host>:3902/mcp (uaeg status prints the URL)\n"
+            "see also       : uaeg keys revoke <KEY_ID> for immediate revocation"
+        ),
+        formatter_class=formatter,
+    )
     p.add_argument("--name", help="display name for the key (default: this server's hostname)")
     p.add_argument("--permissions", choices=PERMISSION_MODES, default="all",
                    help="permission mode (default: all)")
     p.set_defaults(func=cmd_generate)
 
-    p = sub.add_parser("keys", help="key administration")
+    p = sub.add_parser(
+        "keys",
+        help="key administration",
+        description=(
+            "Administer agent API keys. Revocation is immediate (per-request\n"
+            "verification) and terminates the key's live sessions/jobs\n"
+            "unless --keep-processes is given."
+        ),
+        epilog=(
+            "subcommands : list | revoke KEY_ID | rotate KEY_ID\n"
+            "exit codes   : 0 ok | 1 unknown key | 2 unknown action\n"
+            "examples    : uaeg keys list\n"
+            "               sudo uaeg keys revoke 3f9c...\n"
+            "               sudo uaeg keys rotate 3f9c... --name \"Claude-2\"\n"
+            "rotation     : issues the replacement BEFORE revoking the old key\n"
+            "               (never leaves the operator keyless)"
+        ),
+        formatter_class=formatter,
+    )
     keys_sub = p.add_subparsers(dest="keys_action", required=True)
     keys_sub.add_parser("list", help="list all keys")
     pr = keys_sub.add_parser("revoke", help="revoke a key immediately")
@@ -928,7 +1138,23 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--name", help="new display name (default: keep current)")
     p.set_defaults(func=cmd_keys)
 
-    p = sub.add_parser("jobs", help="background job inspection")
+    p = sub.add_parser(
+        "jobs",
+        help="background job inspection",
+        description=(
+            "Inspect background jobs: list, status, captured output and\n"
+            "cancellation (SIGTERM then SIGKILL to the whole process group)."
+        ),
+        epilog=(
+            "subcommands : list | status JOB_ID | output JOB_ID | cancel JOB_ID\n"
+            "output args : --stream stdout|stderr | --offset N | --limit N (0=all)\n"
+            "exit codes   : 0 ok | 1 unknown job | 2 unknown action\n"
+            "examples    : uaeg jobs list --limit 10\n"
+            "               uaeg jobs output <id> --stream stderr --limit 4096\n"
+            "               sudo uaeg jobs cancel <id>"
+        ),
+        formatter_class=formatter,
+    )
     jobs_sub = p.add_subparsers(dest="jobs_action", required=True)
     pj = jobs_sub.add_parser("list", help="list recent jobs")
     pj.add_argument("--limit", type=int, default=50)
@@ -943,7 +1169,21 @@ def build_parser() -> argparse.ArgumentParser:
     pj.add_argument("job_id")
     p.set_defaults(func=cmd_jobs)
 
-    p = sub.add_parser("sessions", help="terminal session inspection")
+    p = sub.add_parser(
+        "sessions",
+        help="terminal session inspection",
+        description=(
+            "Inspect persistent terminal (PTY) sessions and terminate them\n"
+            "(SIGHUP then SIGKILL to the process group)."
+        ),
+        epilog=(
+            "subcommands : list | kill SESSION_ID\n"
+            "exit codes   : 0 ok | 1 unknown session | 2 unknown action\n"
+            "examples    : uaeg sessions list\n"
+            "               sudo uaeg sessions kill <session_id>"
+        ),
+        formatter_class=formatter,
+    )
     s_sub = p.add_subparsers(dest="sessions_action", required=True)
     ps = s_sub.add_parser("list", help="list recent sessions")
     ps.add_argument("--limit", type=int, default=100)
@@ -951,10 +1191,75 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("session_id")
     p.set_defaults(func=cmd_sessions)
 
-    sub.add_parser("status", help="service and endpoint status").set_defaults(func=cmd_status)
-    sub.add_parser("doctor", help="run full diagnostics").set_defaults(func=cmd_doctor)
+    sub.add_parser(
+        "status",
+        help="service and endpoint status",
+        description=(
+            "One-screen operational snapshot: service state (init-system\n"
+            "aware), listeners, dashboard auth mode, health endpoint, key/job\n"
+            "counts and the advertised MCP URL."
+        ),
+        epilog=(
+            "preconditions : none (works even when the service is down)\n"
+            "side effects  : none (read-only; probes the health endpoint)\n"
+            "exit codes    : 0 listeners listening + health ok | 1 otherwise\n"
+            "examples      : uaeg status\n"
+            "machine form  : uaeg doctor --json (structured diagnostics)"
+        ),
+        formatter_class=formatter,
+    ).set_defaults(func=cmd_status)
 
-    p = sub.add_parser("db", help="database maintenance (backup / integrity check)")
+    p = sub.add_parser(
+        "doctor",
+        help="run full diagnostics",
+        description=(
+            "Full non-mutating diagnostics with actionable remediation:\n"
+            "configuration, data dir, database integrity, service (init-system\n"
+            "aware), listeners, health endpoint, TLS certificate (parse,\n"
+            "key match, SAN coverage, expiry, key permissions), execution\n"
+            "user, dashboard auth, exec shell and disk space."
+        ),
+        epilog=(
+            "arguments     : --json   machine-readable, versioned schema\n"
+            "                (uaeg.doctor/v1: checks[] with PASS|FAIL, notes[],\n"
+            "                 summary, exit_code; stdout carries ONLY the JSON)\n"
+            "preconditions : none (works uninstalled - reports everything down)\n"
+            "side effects  : none by design (doctor never repairs; use\n"
+            "                uaeg repair / uaeg update / uaeg rollback)\n"
+            "secrets       : never revealed (no key material, no verifiers,\n"
+            "                no passwords in any output mode)\n"
+            "exit codes    : 0 all checks passed | 1 at least one check failed\n"
+            "examples      : uaeg doctor\n"
+            "                 uaeg doctor --json | jq .summary\n"
+            "see also      : docs/TLS.md for the certificate tutorial"
+        ),
+        formatter_class=formatter,
+    )
+    p.add_argument("--json", action="store_true",
+                   help="emit machine-readable diagnostics (uaeg.doctor/v1)")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser(
+        "db",
+        help="database maintenance (backup / integrity check)",
+        description=(
+            "Database maintenance. `backup` writes a transactionally\n"
+            "consistent snapshot via the SQLite online-backup API (safe\n"
+            "while the service runs) and verifies it immediately; `check`\n"
+            "runs a quick_check integrity pass."
+        ),
+        epilog=(
+            "subcommands : backup [--out FILE] | check\n"
+            "defaults     : <data_dir>/uaeg-backup-<timestamp>.db, mode 0600\n"
+            "preconditions: an initialized database\n"
+            "side effects : backup writes (and verifies) a snapshot file\n"
+            "exit codes   : 0 ok | 1 no database / failed verification | 2 usage\n"
+            "examples    : sudo uaeg db backup\n"
+            "               sudo uaeg db backup --out /root/uaeg-before-upgrade.db\n"
+            "               uaeg db check"
+        ),
+        formatter_class=formatter,
+    )
     db_sub = p.add_subparsers(dest="db_action", required=True)
     pb = db_sub.add_parser("backup", help="write a consistent snapshot (online backup API)")
     pb.add_argument("--out", help="destination file (default: <data_dir>/uaeg-backup-<ts>.db)")
@@ -967,7 +1272,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("version", help="print the UAEG version").set_defaults(func=_cmd_version)
 
-    p = sub.add_parser("config", help="configuration management")
+    p = sub.add_parser(
+        "config",
+        help="configuration management",
+        description=(
+            "Read and modify the persistent configuration. Every `set`\n"
+            "re-validates the WHOLE configuration before saving (an invalid\n"
+            "value is refused; the file is never left broken)."
+        ),
+        epilog=(
+            "subcommands : show | get KEY | set KEY VALUE\n"
+            "dotted keys  : mcp.bind, mcp.port, dashboard.bind, tls.mode,\n"
+            "               tls.cert, tls.key, exec.shell, exec.max_sessions, ...\n"
+            "values       : auto-typed (true/false, numbers, JSON arrays, strings)\n"
+            "exit codes   : 0 ok | 1 unknown key / invalid value | 2 usage\n"
+            "examples    : uaeg config get mcp.port\n"
+            "               sudo uaeg config set dashboard.tls true\n"
+            "               sudo uaeg config set network.allowed_dashboard_cidrs '[\"192.168.1.0/24\"]'\n"
+            "apply        : restart the service afterwards (the printed hint\n"
+            "               matches your init system: systemctl or rc-service)"
+        ),
+        formatter_class=formatter,
+    )
     c_sub = p.add_subparsers(dest="config_action", required=True)
     c_sub.add_parser("show", help="print the effective configuration")
     pg = c_sub.add_parser("get", help="get a dotted config value")
@@ -976,6 +1302,157 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("key")
     ps.add_argument("value")
     p.set_defaults(func=cmd_config)
+
+    # ------------------------------------------------------------------
+    # Operations commands (B3/B4): update / repair / rollback / service.
+    # These delegate to the TRUSTED installation/update chain - there is
+    # no second updater implementation in Python.
+    # ------------------------------------------------------------------
+    p = sub.add_parser(
+        "update",
+        help="verified safe upgrade through the trusted release channel",
+        description=(
+            "Upgrade UAEG through the VERIFIED release channel: the trusted\n"
+            "bootstrap (/usr/local/sbin/uaeg-upgrade, installed by install.sh\n"
+            "and refreshed by the updater) resolves the latest stable release,\n"
+            "verifies the Ed25519-signed manifest, verifies and runs the\n"
+            "versioned updater, which snapshots the pre-upgrade state, stages\n"
+            "the release, verifies zero data loss and rolls back automatically\n"
+            "on ANY failure. Nothing unverified is ever executed."
+        ),
+        epilog=(
+            "syntax       : uaeg update [--check | --dry-run] [--version X.Y.Z] [--yes]\n"
+            "flags        : --check      read-only: current vs latest version\n"
+            "               --dry-run    preview the upgrade plan, change nothing\n"
+            "               --version V pin the target release (default: latest)\n"
+            "               --yes        non-interactive (otherwise confirmed)\n"
+            "defaults     : latest published stable release, interactive\n"
+            "preconditions: an installation + the system bootstrap; root (the\n"
+            "               bootstrap elevates itself via sudo if needed)\n"
+            "side effects : application replaced; keys, database, dashboard\n"
+            "               password, TLS material and configuration PRESERVED;\n"
+            "               a recovery point is created first\n"
+            "exit codes   : propagated from the trusted chain: 0 ok | 1 error |\n"
+            "               2 rolled back (automatic rollback happened) |\n"
+            "               3 not installed | 5 downgrade refused;\n"
+            "               CLI-level: 4 bootstrap missing\n"
+            "examples     : uaeg update --check\n"
+            "               sudo uaeg update --dry-run\n"
+            "               sudo uaeg update --version 1.2.0\n"
+            "               sudo uaeg update --yes\n"
+            "see also     : docs/UPGRADE_CONTRACT.md, docs/BOOTSTRAP.md\n"
+            "interactive  : the updater shows the plan and asks before the\n"
+            "               service is stopped; no background upgrades ever run\n"
+            "               from read-only commands (doctor/status)"
+        ),
+        formatter_class=formatter,
+    )
+    p.add_argument("--check", action="store_true", help="read-only: report available update")
+    p.add_argument("--dry-run", action="store_true", help="preview the upgrade plan only")
+    p.add_argument("--version", help="pin the target release (default: latest stable)")
+    p.add_argument("--yes", "-y", action="store_true", help="non-interactive")
+    p.set_defaults(func=opscli.cmd_update)
+
+    p = sub.add_parser(
+        "repair",
+        help="verified re-installation of the current version",
+        description=(
+            "Repair through the VERIFIED release channel pinned at the version\n"
+            "already installed: the updater redeploys the application, rebuilds\n"
+            "the venv and re-registers the service while PRESERVING keys, the\n"
+            "database, the dashboard password, the TLS material and the\n"
+            "configuration, and rolling back on any failure. No credential is\n"
+            "reset or regenerated."
+        ),
+        epilog=(
+            "syntax       : uaeg repair [--dry-run] [--yes]\n"
+            "flags        : --dry-run   preview the repair plan, change nothing\n"
+            "               --yes       non-interactive\n"
+            "defaults     : the installed version (verified by tag)\n"
+            "preconditions: a published release tag matching the installed\n"
+            "               version + the system bootstrap; root\n"
+            "side effects : application/venv/service re-registered; data and\n"
+            "               configuration PRESERVED; recovery point created\n"
+            "exit codes   : propagated from the trusted chain (0 ok, 1 error,\n"
+            "               2 rolled back, 3 not installed); CLI-level: 4 bootstrap\n"
+            "               missing\n"
+            "examples     : uaeg repair --dry-run\n"
+            "               sudo uaeg repair\n"
+            "source installs (unpublished version): run the installer from\n"
+            "               the source checkout instead: sudo bash install.sh --repair\n"
+            "see also     : docs/TROUBLESHOOTING.md (canonical recovery flow)"
+        ),
+        formatter_class=formatter,
+    )
+    p.add_argument("--dry-run", action="store_true", help="preview the repair plan only")
+    p.add_argument("--yes", "-y", action="store_true", help="non-interactive")
+    p.set_defaults(func=opscli.cmd_repair)
+
+    p = sub.add_parser(
+        "rollback",
+        help="list recovery points; restore one with --backup",
+        description=(
+            "Read-only by default: lists the recovery points recorded by the\n"
+            "updater under the backups root (/var/backups/uaeg). Restoring is\n"
+            "the explicit, DESTRUCTIVE operation `uaeg rollback --backup ID`:\n"
+            "it delegates to the trusted bootstrap, and the updater asks for a\n"
+            "final confirmation before replacing data and configuration with\n"
+            "the pre-upgrade state (changes made after that backup are LOST)."
+        ),
+        epilog=(
+            "syntax       : uaeg rollback [--backup ID] [--yes]\n"
+            "flags        : --backup ID  restore that recovery point (without\n"
+            "                            it: LIST the points, read-only)\n"
+            "               --yes       skip the final confirmation (dangerous)\n"
+            "defaults     : latest recovery point when --backup is given without\n"
+            "               --dry-run... restore semantics follow the updater\n"
+            "preconditions: existing recovery points (created by every verified\n"
+            "               upgrade); root for restoring\n"
+            "side effects : LIST = none; RESTORE = data + configuration replaced\n"
+            "               with the pre-upgrade state (the full backup stays on\n"
+            "               disk as evidence + manual recovery)\n"
+            "exit codes   : list: 0; restore: propagated from the trusted chain\n"
+            "               (0 ok, 1 -> 10 recovery failure, 2 rolled back,\n"
+            "               3 not installed); CLI-level: 4 bootstrap missing\n"
+            "examples     : uaeg rollback\n"
+            "               sudo uaeg rollback --backup upgrade-20261212-1015\n"
+            "               sudo uaeg rollback --backup upgrade-20261212-1015 --yes\n"
+            "see also     : docs/UPGRADE_CONTRACT.md (contract U-6/U-7)"
+        ),
+        formatter_class=formatter,
+    )
+    p.add_argument("--backup", help="restore this recovery point (default: list them)")
+    p.add_argument("--yes", "-y", action="store_true", help="non-interactive")
+    p.set_defaults(func=opscli.cmd_rollback)
+
+    p = sub.add_parser(
+        "service",
+        help="service management (init-system aware)",
+        description=(
+            "Manage the UAEG service through the DETECTED init system: systemd\n"
+            "(systemctl) on Debian/RHEL families, OpenRC (rc-service/rc-update)\n"
+            "on Alpine. Only operations the init system actually supports are\n"
+            "executed; on hosts with no service manager the command refuses\n"
+            "with guidance instead of running misleading commands."
+        ),
+        epilog=(
+            "syntax       : uaeg service start|stop|restart|status|enable|disable\n"
+            "defaults     : service name 'uaeg' (UAEG_SERVICE_NAME overrides)\n"
+            "preconditions: a service manager (systemd/OpenRC) and a registered\n"
+            "               unit (install.sh registers it)\n"
+            "permissions  : root for start/stop/restart/enable/disable\n"
+            "exit codes   : 0 ok | 8 service failure | 4 no supported init system\n"
+            "examples     : sudo uaeg service restart\n"
+            "               uaeg service status\n"
+            "               sudo uaeg service enable   # start at boot\n"
+            "equivalents  : systemctl restart uaeg / rc-service uaeg restart"
+        ),
+        formatter_class=formatter,
+    )
+    s_sub = p.add_subparsers(dest="service_action", required=True)
+    for action in ("start", "stop", "restart", "status", "enable", "disable"):
+        s_sub.add_parser(action, help=f"{action} the UAEG service")
+    p.set_defaults(func=opscli.cmd_service)
 
     return parser
 

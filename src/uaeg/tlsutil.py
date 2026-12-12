@@ -344,6 +344,117 @@ def validate_self_signed_pair(
     return problems
 
 
+def validate_manual_pair(
+    cert_path: str | os.PathLike[str],
+    key_path: str | os.PathLike[str],
+    host: str,
+    renewal_window_days: int = RENEWAL_WINDOW_DAYS,
+) -> dict[str, Any]:
+    """Full preflight for operator-provided (manual) TLS material (A2).
+
+    Returns ``{"problems": [...], "notes": [...]}``:
+
+    - ``problems`` make the pair UNUSABLE for ``host`` and must stop an
+      installation before destructive mutations: missing file, unparseable
+      certificate/key, cert/key MISMATCH, EXPIRED certificate, SAN not
+      covering the host.
+    - ``notes`` are advisory: expiry within the renewal window (renewal is
+      the operator's job), private key readable beyond its owner.
+
+    This is the SAME semantics the server enforces at startup
+    (``server.py`` loads the pair and fails closed on parse/mismatch/
+    expiry), exposed as a list so the installer can run it as a preflight
+    through the application interpreter. A successful preflight does NOT
+    imply a verified service startup - the installer still verifies the
+    service at the end of the installation.
+    """
+    cert_path, key_path = Path(cert_path), Path(key_path)
+    problems: list[str] = []
+    notes: list[str] = []
+
+    if not cert_path.is_file():
+        problems.append(f"certificate file not found: {cert_path}")
+        return {"problems": problems, "notes": notes}
+    if not key_path.is_file():
+        problems.append(f"private key file not found: {key_path}")
+        return {"problems": problems, "notes": notes}
+    if not os.access(cert_path, os.R_OK):
+        problems.append(f"certificate file is not readable: {cert_path}")
+        return {"problems": problems, "notes": notes}
+    if not os.access(key_path, os.R_OK):
+        problems.append(f"private key file is not readable: {key_path}")
+        return {"problems": problems, "notes": notes}
+
+    try:
+        summary = certificate_summary(cert_path)
+    except TlsProvisionError as exc:
+        problems.append(
+            f"the certificate cannot be parsed: {str(exc).splitlines()[0]} "
+            f"({cert_path}) - it is not a valid PEM certificate"
+        )
+        return {"problems": problems, "notes": notes}
+
+    # Key parse + pair match: the classic preflight failure (a valid cert
+    # beside the WRONG key passes existence/parse checks and only explodes
+    # at service startup).
+    if not key_matches_cert(cert_path, key_path):
+        try:
+            _run_openssl(["pkey", "-in", str(key_path), "-noout"])
+        except TlsProvisionError as exc:
+            problems.append(
+                f"the private key cannot be parsed: {str(exc).splitlines()[0]} "
+                f"({key_path}) - it is not a valid PEM private key"
+            )
+        else:
+            problems.append(
+                "the private key does NOT belong to the certificate "
+                f"(their public keys differ): cert={cert_path}, "
+                f"key={key_path}. Provide the matching pair "
+                "(fullchain.pem + privkey.pem come from the same issuance)."
+            )
+        return {"problems": problems, "notes": notes}
+
+    # Expiry: expired is a hard failure (the server refuses to start with
+    # expired manual material); near-expiry is a renewal note.
+    if expires_within(cert_path, 0):
+        problems.append(
+            f"the certificate has EXPIRED (notAfter={summary.get('not_after')}) "
+            "- renew it (`certbot renew` or replace the pair) and re-run"
+        )
+    elif expires_within(cert_path, renewal_window_days * 86400):
+        notes.append(
+            f"the certificate expires within {renewal_window_days} days "
+            f"(notAfter={summary.get('not_after')}) - plan the renewal"
+        )
+
+    # SAN coverage of the configured host: installers must catch this
+    # BEFORE mutating (hosted clients will fail hostname verification
+    # otherwise; the runtime warns, the installer refuses).
+    if not certificate_covers_host(summary, host):
+        problems.append(
+            f"the certificate does not cover the configured host {host!r} "
+            f"(SAN: {', '.join(summary.get('san') or []) or 'none'}). "
+            "Fix with --public-ip/--domain matching the certificate, or "
+            "provide a certificate whose SAN covers the host."
+        )
+
+    # Private-key permission hygiene (advisory: the service runs as root
+    # and can read 0600 files; world/group readable key material is a
+    # local-privilege risk worth refusing to stay silent about).
+    try:
+        mode = os.stat(key_path).st_mode & 0o777
+    except OSError:
+        mode = None
+    if mode is not None and mode & 0o044:
+        notes.append(
+            f"the private key is readable beyond its owner "
+            f"(mode {oct(mode)[2:]}): {key_path} - tighten it: "
+            f"chmod 0600 {key_path}"
+        )
+
+    return {"problems": problems, "notes": notes}
+
+
 def ensure_self_signed(
     cert_path: str | os.PathLike[str],
     key_path: str | os.PathLike[str],

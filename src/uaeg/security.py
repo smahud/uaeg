@@ -202,4 +202,3 @@ def redact_secrets(text: str | None) -> str:
     for pattern, replacement in _REDACTION_RULES:
         out = pattern.sub(replacement, out)
     return out
-
