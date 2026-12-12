@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the tagged commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 (A5: SHA-pinned)
 
       - name: Verify the tagged tree ships the documented scripts
         run: |
@@ -88,9 +88,16 @@ jobs:
           cp "release/manifests/v${VERSION}/install.sh.sha256" dist/install.sh.sha256
           cp "release/manifests/v${VERSION}/upgrade.sh.sha256" dist/upgrade.sh.sha256
           cp "release/manifests/v${VERSION}/uaeg-updater-${VERSION}.sh.sha256" "dist/uaeg-updater-${VERSION}.sh.sha256"
+          # A5 (enterprise program 2026-12-13): the release carries a
+          # CycloneDX SBOM generated from the SAME pyproject.toml the CI
+          # SBOM gate validated for this exact SHA (a software bill of
+          # materials for the published artifact set).
+          python3 release/make_sbom.py --out dist/uaeg-sbom.cdx.json
+          ( cd dist && sha256sum uaeg-sbom.cdx.json > uaeg-sbom.cdx.json.sha256 )
           # Verify the sidecars actually pass against the staged bytes.
           ( cd dist && sha256sum -c install.sh.sha256 && sha256sum -c upgrade.sh.sha256 \
-            && sha256sum -c "uaeg-updater-${VERSION}.sh.sha256" )
+            && sha256sum -c "uaeg-updater-${VERSION}.sh.sha256" \
+            && sha256sum -c uaeg-sbom.cdx.json.sha256 )
           ls -la dist/
 
       - name: Create the GitHub Release with assets
@@ -105,6 +112,7 @@ jobs:
           - \`upgrade.sh\` + \`.sha256\` — the PERMANENT upgrade bootstrap: download ONCE, reuse for every future release (\`sudo bash upgrade.sh\`; docs/UPGRADE_CONTRACT.md, contract v3).
           - \`uaeg-updater-${VERSION}.sh\` + \`.sha256\` — the versioned safe-upgrade updater (fetched and verified automatically by the bootstrap).
           - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-5 since v1.0.0 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed).
+          - \`uaeg-sbom.cdx.json\` + \`.sha256\` — CycloneDX 1.5 software bill of materials generated from the tagged tree's pyproject.toml (A5 supply-chain control).
 
           One-time setup for existing installations:
           \`\`\`bash
@@ -119,7 +127,8 @@ jobs:
             dist/install.sh dist/install.sh.sha256 \
             dist/upgrade.sh dist/upgrade.sh.sha256 \
             "dist/uaeg-updater-${VERSION}.sh" "dist/uaeg-updater-${VERSION}.sh.sha256" \
-            dist/uaeg-manifest.json dist/uaeg-manifest.json.sig
+            dist/uaeg-manifest.json dist/uaeg-manifest.json.sig \
+            dist/uaeg-sbom.cdx.json dist/uaeg-sbom.cdx.json.sha256
 
       - name: Smoke-check the documented download URLs
         env:

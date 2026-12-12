@@ -37,6 +37,9 @@ REQUIRED_WORKFLOW_PATH = ".github/workflows/ci.yml"
 #: The complete required job set of the CI workflow (display names as the
 #: Actions API reports them). A required job that did not run on the SHA is
 #: a REJECTION - the release gate cannot be satisfied by a subset.
+#: A5 (enterprise program 2026-12-13): secret scanning and SBOM generation
+#: are mandatory release gates now - keep this tuple in lockstep with
+#: .github/workflows/ci.yml job names.
 REQUIRED_JOBS = (
     "Test (Python 3.11)",
     "Test (Python 3.12)",
@@ -45,6 +48,9 @@ REQUIRED_JOBS = (
     "ShellCheck (installer, updater, uninstall)",
     "Python lint (ruff)",
     "Dependency audit (pip-audit)",
+    "Secret scanning (gitleaks)",
+    "SBOM generation (CycloneDX)",
+    "Pre-commit (hygiene + ruff + bash -n)",
     "Safe-upgrade contract tests (bootstrap + updater)",
     "Install script smoke (no-service mode)",
 )
@@ -71,6 +77,23 @@ def evaluate_gate(
                      every run handed over.
     ``sha``        : the exact commit the release is being cut from.
 
+    Authoritative-latest-run semantics (enterprise program 2026-12-13):
+
+    Several runs can exist for one SHA (push + pull_request triggers, or an
+    operator re-run/second invocation). The AUTHORITATIVE run is the LATEST
+    one (highest run id) - exactly what a human looking at the Actions tab
+    would judge. Verdict rules:
+
+    - no run of the required workflow on the exact SHA -> reject;
+    - the authoritative latest run is queued/in_progress -> reject (wait);
+    - the authoritative latest run failed/was cancelled -> reject, EVEN IF
+      an OLDER successful run exists on the same SHA (a stale green run
+      must never authorize a release over a newer red one);
+    - an OLDER failed run that a NEWER successful run supersedes (a re-run
+      or second invocation) does NOT block the release;
+    - on the authoritative run, EVERY required job must be present,
+      completed and successful - a missing job is a rejection.
+
     Returns (accepted, reason). Rejections always name the blocking fact.
     """
     sha = (sha or "").lower()
@@ -87,31 +110,26 @@ def evaluate_gate(
             f"no '{workflow_name}' workflow run exists for commit {sha[:12]} - "
             "push the commit, wait for CI to complete, then tag",
         )
-    for run in matching:
-        status = run.get("status")
-        conclusion = run.get("conclusion")
-        if status != "completed":
-            return (
-                False,
-                f"CI run {run.get('id')} on {sha[:12]} is {status} "
-                "(not completed) - wait for every required job to finish",
-            )
-        if conclusion != "success":
-            return (
-                False,
-                f"CI run {run.get('id')} on {sha[:12]} concluded "
-                f"'{conclusion}' - a release requires a fully successful run",
-            )
-    # At least one matching run is completed+successful; verify its jobs.
-    # Prefer the newest successful run (re-runs supersede older attempts).
-    good_runs = [
-        r
-        for r in matching
-        if r.get("status") == "completed" and r.get("conclusion") == "success"
-    ]
-    if not good_runs:  # pragma: no cover - defensive, status filtered above
-        return False, f"no successful '{workflow_name}' run on {sha[:12]}"
-    run = max(good_runs, key=lambda r: r.get("id") or 0)
+    # The authoritative run is the LATEST one on this exact SHA. Runs of
+    # other workflows / other SHAs never participate in the decision.
+    run = max(matching, key=lambda r: r.get("id") or 0)
+    older = [r for r in matching if r is not run]
+    status = run.get("status")
+    conclusion = run.get("conclusion")
+    if status != "completed":
+        return (
+            False,
+            f"CI run {run.get('id')} (the LATEST run on {sha[:12]}) is "
+            f"{status} (not completed) - wait for every required job to "
+            "finish before tagging",
+        )
+    if conclusion != "success":
+        return (
+            False,
+            f"CI run {run.get('id')} (the LATEST run on {sha[:12]}) "
+            f"concluded '{conclusion}' - the authoritative latest run "
+            "gates the release, not any older successful run",
+        )
     jobs = jobs_by_run.get(run.get("id"), [])
     by_name = {_norm(j.get("name") or ""): j for j in jobs}
     problems: list[str] = []
@@ -130,13 +148,22 @@ def evaluate_gate(
     if problems:
         return (
             False,
-            "CI run %s on %s does not satisfy the release gate: %s"
+            "CI run %s (the latest on %s) does not satisfy the release "
+            "gate: %s"
             % (run.get("id"), sha[:12], "; ".join(problems)),
         )
+    superseded = len(older)
     return (
         True,
-        "release gate passed: %d/%d required jobs successful on %s (run %s)"
-        % (len(required_jobs), len(required_jobs), sha[:12], run.get("id")),
+        "release gate passed: %d/%d required jobs successful on %s "
+        "(authoritative run %s%s)"
+        % (
+            len(required_jobs),
+            len(required_jobs),
+            sha[:12],
+            run.get("id"),
+            f", {superseded} older run(s) superseded" if superseded else "",
+        ),
     )
 
 

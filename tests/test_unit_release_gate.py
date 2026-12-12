@@ -121,5 +121,146 @@ def test_gate_job_name_matching_is_case_and_space_insensitive():
 def test_gate_required_job_set_covers_the_full_matrix_and_quality_gates():
     names = " ".join(gate.REQUIRED_JOBS).lower()
     for must in ("3.11", "3.12", "3.13", "shellcheck", "ruff", "pip-audit",
-                 "contract tests", "installer", "os support"):
+                 "contract tests", "installer", "os support",
+                 "secret scanning", "sbom"):
         assert must in names, f"required job missing: {must}"
+
+
+def test_gate_required_jobs_match_the_ci_workflow_job_names():
+    # A5 lockstep: every required job name must exist verbatim (after
+    # normalization) as a job display name in .github/workflows/ci.yml,
+    # and vice versa for the quality gates - otherwise the gate rejects
+    # every release (missing job) or silently skips a real CI job.
+    import re
+    from pathlib import Path
+
+    ci = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+    text = ci.read_text(encoding="utf-8")
+    job_names = re.findall(r"^\s*name:\s*(.+)$", text, re.M)
+    # Matrix expressions (${{ ... }}) become the concrete version the API
+    # reports at run time; 'uaeg-sbom' is an artifact name, not a job name.
+    norm = {
+        re.sub(r"\$\{\{.*?\}\}", "X", n).strip().lower()
+        for n in job_names
+        if "matrix" in n or "(" in n
+    }
+    for required in gate.REQUIRED_JOBS:
+        expected = (
+            required.replace("3.11", "X").replace("3.12", "X").replace("3.13", "X")
+        )
+        assert expected.lower() in norm, (
+            f"required job {required!r} is not a job name in ci.yml "
+            f"(after matrix substitution)"
+        )
+
+
+# ======================================================================
+# Authoritative-latest-run semantics (enterprise program 2026-12-13)
+#
+# Several runs can exist for one SHA (push + pull_request triggers, an
+# operator re-run, a second invocation). The gate must judge ONLY the
+# LATEST run: a rerun that turned red must block (stale green must never
+# authorize), a rerun that turned green must release (the older red is
+# superseded). These scenarios were previously missing entirely.
+# ======================================================================
+def test_gate_rejects_a_single_failed_run():
+    accepted, reason = gate.evaluate_gate(
+        [_run(conclusion="failure")], {1: JOBS_OK}, SHA
+    )
+    assert not accepted and "failure" in reason
+
+
+def test_gate_accepts_rerun_older_failed_newer_successful():
+    # The re-run superseded the failure: the authoritative latest run is
+    # green, and every required job ran on IT (not on the failed one).
+    runs = [
+        _run(run_id=101, conclusion="failure"),
+        _run(run_id=102, conclusion="success"),
+    ]
+    accepted, reason = gate.evaluate_gate(runs, {102: JOBS_OK}, SHA)
+    assert accepted, reason
+    assert "102" in reason and "1 older run(s) superseded" in reason
+
+
+def test_gate_rejects_older_successful_newer_failed():
+    # The critical inversion: a stale green run must NEVER authorize a
+    # release over a newer red one.
+    runs = [
+        _run(run_id=101, conclusion="success"),
+        _run(run_id=102, conclusion="failure"),
+    ]
+    accepted, reason = gate.evaluate_gate(runs, {101: JOBS_OK}, SHA)
+    assert not accepted
+    assert "102" in reason and "authoritative latest run" in reason
+
+
+def test_gate_rejects_newer_in_progress_even_with_older_success():
+    runs = [
+        _run(run_id=101, conclusion="success"),
+        _run(run_id=102, status="in_progress", conclusion=None),
+    ]
+    accepted, reason = gate.evaluate_gate(runs, {101: JOBS_OK}, SHA)
+    assert not accepted
+    assert "102" in reason and "in_progress" in reason
+
+
+def test_gate_rejects_newer_queued_run():
+    runs = [
+        _run(run_id=101, conclusion="success"),
+        _run(run_id=102, status="queued", conclusion=None),
+    ]
+    accepted, reason = gate.evaluate_gate(runs, {101: JOBS_OK}, SHA)
+    assert not accepted and "queued" in reason
+
+
+def test_gate_jobs_are_verified_on_the_authoritative_run_only():
+    # A complete green job set on the OLDER run does not satisfy the gate
+    # when the newer authoritative run lacks a required job.
+    runs = [
+        _run(run_id=101, conclusion="success"),
+        _run(run_id=102, conclusion="success"),
+    ]
+    short = [j for j in JOBS_OK if j["name"] != gate.REQUIRED_JOBS[-1]]
+    accepted, reason = gate.evaluate_gate(runs, {101: JOBS_OK, 102: short}, SHA)
+    assert not accepted
+    assert "102" in reason and "did not run" in reason
+
+
+def test_gate_rerun_of_the_same_run_id_uses_the_updated_state():
+    # GitHub re-runs update the run object in place: the API reports the
+    # CURRENT state. A payload where the single run is again in_progress
+    # (a re-run underway) must be rejected, even though the same run id
+    # previously completed successfully.
+    accepted, reason = gate.evaluate_gate(
+        [_run(status="in_progress", conclusion=None)], {1: []}, SHA
+    )
+    assert not accepted and "in_progress" in reason
+
+
+def test_gate_cancelled_rerun_beats_older_success():
+    runs = [
+        _run(run_id=101, conclusion="success"),
+        _run(run_id=102, conclusion="cancelled"),
+    ]
+    accepted, reason = gate.evaluate_gate(runs, {101: JOBS_OK}, SHA)
+    assert not accepted
+    assert "102" in reason and "cancelled" in reason
+
+
+def test_gate_latest_run_selection_is_not_list_order_dependent():
+    # The newest run must be identified by run id, not by list position.
+    runs = [
+        _run(run_id=102, conclusion="failure"),   # newest, listed FIRST
+        _run(run_id=101, conclusion="success"),
+    ]
+    accepted, reason = gate.evaluate_gate(runs, {101: JOBS_OK}, SHA)
+    assert not accepted
+    assert "102" in reason
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -1,0 +1,44 @@
+# Pre-commit quality gates (enterprise program 2026-12-13, Phase G).
+#
+# The SAME gates run in CI (.github/workflows/ci.yml): ruff F/E9 on the
+# whole tree, bash -n syntax checks on every shell entrypoint, plus the
+# generic hygiene hooks. Third-party hook repos are pinned to immutable
+# commit SHAs exactly like the CI actions.
+#
+# Run locally:  pre-commit run --all-files
+# Install:      pip install pre-commit && pre-commit install
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # v5.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: ^report/evidence/  # historical evidence files stay byte-exact
+      - id: end-of-file-fixer
+        exclude: ^report/evidence/
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+        exclude: ^report/evidence/.*\.jsonl.*$  # jsonl is not a single JSON doc
+        types: [json]
+      - id: mixed-line-ending
+        args: [--fix=lf]
+        exclude: ^report/evidence/  # historical evidence files stay byte-exact
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 89c421dff2e1026ba12cdb9ebd731f4a83aa8021  # v0.8.6
+    hooks:
+      - id: ruff
+        # The project's deliberate lint contract (matches CI exactly):
+        # pyflakes-class real defects; F841/F811 are known test-layer noise.
+        # (pre-commit passes the linted filenames itself - no paths here.)
+        args: ["--select", "F,E9", "--ignore", "F841,F811"]
+
+  - repo: local
+    hooks:
+      - id: bash-syntax
+        name: bash -n syntax gate (installer, updater, uninstall, tests)
+        language: system
+        entry: bash -n
+        files: ^(install|upgrade|updater|uninstall)\.sh$|^tests/.*\.sh$
+        pass_filenames: true
