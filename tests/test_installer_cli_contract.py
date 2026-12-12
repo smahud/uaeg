@@ -487,5 +487,220 @@ def test_upgrade_sh_complete_version_pair_passes_the_parser(patched_upgrade_sh):
     assert "UAEG upgrade bootstrap" in proc.stdout
 
 
+# ======================================================================
+# A2 (enterprise program 2026-12-13): manual TLS preflight, parse time
+#
+# The installer's manual-TLS preflight previously validated only file
+# EXISTENCE and openssl parse - a mismatched pair, an expired or
+# wrong-SAN certificate sailed through and detonated only when the service
+# started (after the application had been replaced and the service
+# stopped). The full preflight now runs at PARSE TIME (pre-root,
+# pre-mutation - asserted here exactly like the incident class above),
+# again post-root before the first mutation, and finally in the TLS
+# provisioning phase through uaeg.tlsutil with the resolved host (covered
+# by the Python unit suite tests/test_unit_tls_preflight.py).
+# ======================================================================
+def _pair(tmp_path, name: str, san: str, days: int = 400):
+    cert, key = tmp_path / f"{name}.crt", tmp_path / f"{name}.key"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+            "-days", str(days), "-nodes", "-subj", "/CN=preflight",
+            "-addext", f"subjectAltName={san}",
+            "-keyout", str(key), "-out", str(cert),
+        ],
+        check=True, capture_output=True,
+    )
+    return cert, key
+
+
+def test_a2_mismatched_key_pair_rejected_before_mutation(tmp_path):
+    good_cert, _ = _pair(tmp_path, "good", "DNS:gw.example.com")
+    _, other_key = _pair(tmp_path, "other", "DNS:other.example.com")
+    proc = run_installer(
+        "--cert", str(good_cert), "--key", str(other_key), cwd=tmp_path
+    )
+    assert proc.returncode != 0
+    assert "do NOT belong to each other" in _clean(proc.stderr)
+    assert "must run as root" not in proc.stderr
+    # Nothing was mutated: the failure happened at parse time, before the
+    # root gate, so no bootstrap scratch directories were created anywhere
+    # the installer uses (/tmp/uaeg-*).
+    import glob
+    assert not glob.glob("/tmp/uaeg-bootstrap.*")
+
+
+def test_a2_invalid_certificate_rejected_before_mutation(tmp_path):
+    _, good_key = _pair(tmp_path, "good", "DNS:gw.example.com")
+    bogus = tmp_path / "bogus.crt"
+    bogus.write_text("-----BEGIN CERTIFICATE-----\ngarbage\n-----END CERTIFICATE-----\n")
+    proc = run_installer(
+        "--cert", str(bogus), "--key", str(good_key), cwd=tmp_path
+    )
+    assert proc.returncode != 0
+    assert "cannot parse the certificate" in _clean(proc.stderr)
+    assert "must run as root" not in proc.stderr
+
+
+def test_a2_invalid_private_key_rejected_before_mutation(tmp_path):
+    good_cert, _ = _pair(tmp_path, "good", "DNS:gw.example.com")
+    bogus = tmp_path / "bogus.key"
+    bogus.write_text("-----BEGIN PRIVATE KEY-----\ngarbage\n-----END PRIVATE KEY-----\n")
+    proc = run_installer(
+        "--cert", str(good_cert), "--key", str(bogus), cwd=tmp_path
+    )
+    assert proc.returncode != 0
+    assert "cannot parse the private key" in _clean(proc.stderr)
+    assert "must run as root" not in proc.stderr
+
+
+def test_a2_wrong_san_against_explicit_public_ip_rejected(tmp_path):
+    # --public-ip pins the host explicitly: the certificate MUST cover it.
+    cert, key = _pair(tmp_path, "good", "DNS:gw.example.com,IP:127.0.0.1")
+    proc = run_installer(
+        "--cert", str(cert), "--key", str(key),
+        "--public-ip", "10.9.9.9", cwd=tmp_path,
+    )
+    assert proc.returncode != 0
+    assert "does not cover the configured host" in _clean(proc.stderr)
+    assert "10.9.9.9" in _clean(proc.stderr)
+    assert "must run as root" not in proc.stderr
+
+
+def test_a2_matching_san_against_explicit_public_ip_passes_preflight(patched_installer, tmp_path):
+    # Positive preflight path, exercised ONLY through the root-gate-
+    # disabled copy + --dry-run (an unpatched positive-path run would reach
+    # the root gate and re-exec through sudo - never safe in tests).
+    cert, key = _pair(tmp_path, "good", "DNS:gw.example.com,IP:127.0.0.1")
+    proc = subprocess.run(
+        ["bash", str(patched_installer), "--dry-run",
+         "--cert", str(cert), "--key", str(key),
+         "--public-ip", "127.0.0.1", "--no-service"],
+        capture_output=True, text=True, timeout=120,
+        cwd=str(REPO),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "does not cover" not in _clean(proc.stderr)
+    assert "do NOT belong" not in _clean(proc.stderr)
+    assert "preflight OK" in _clean(proc.stdout + proc.stderr)
+    assert "TLS mode       : manual" in proc.stdout
+
+
+def test_a2_san_check_defers_ipv6_hosts_to_tlsutil(patched_installer, tmp_path):
+    # IPv6 SAN comparison is deferred (semantic comparison in tlsutil);
+    # the parse-time preflight still validates parse/pair/expiry. Uses the
+    # root-gate-disabled copy + --dry-run so the run never mutates anything
+    # (positive-path invocations of the UNPATCHED installer would proceed
+    # to the root gate / sudo re-exec and must not be used in tests).
+    cert, key = _pair(tmp_path, "good", "DNS:gw.example.com,IP:127.0.0.1")
+    proc = subprocess.run(
+        ["bash", str(patched_installer), "--dry-run",
+         "--cert", str(cert), "--key", str(key),
+         "--public-ip", "2001:db8::1"],
+        capture_output=True, text=True, timeout=120,
+        cwd=str(REPO),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "does not cover the configured host" not in _clean(proc.stderr)
+    assert "preflight OK" in _clean(proc.stdout + proc.stderr)
+    assert "IPv6" in _clean(proc.stdout + proc.stderr)
+
+
+def test_a2_expired_certificate_rejected_before_mutation(tmp_path, monkeypatch):
+    # Deterministic expiry: a PATH-shimmed openssl fails -checkend 0 for
+    # our certificate only (simulating an already-expired certificate);
+    # every other invocation is forwarded to the real binary.
+    cert, key = _pair(tmp_path, "good", "DNS:gw.example.com")
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "openssl"
+    shim.write_text(
+        "#!/bin/bash\n"
+        "for a in \"$@\"; do\n"
+        "  if [[ \"$a\" == \"-checkend\" ]]; then\n"
+        f"    if [[ \"$*\" == *\"{cert}\"* ]]; then\n"
+        "      echo 'certificate has expired' >&2\n"
+        "      exit 1\n"
+        "    fi\n"
+        "  fi\n"
+        "done\n"
+        "exec /usr/bin/openssl \"$@\"\n"
+    )
+    shim.chmod(0o755)
+    env = {**__import__("os").environ, "PATH": f"{shim_dir}:{__import__('os').environ['PATH']}"}
+    proc = subprocess.run(
+        ["bash", str(INSTALLER),
+         "--cert", str(cert), "--key", str(key)],
+        capture_output=True, text=True, timeout=60,
+        cwd=str(tmp_path), env=env,
+    )
+    assert proc.returncode != 0
+    assert "has EXPIRED" in _clean(proc.stderr)
+    assert "must run as root" not in proc.stderr
+
+
+def test_a2_unreadable_key_defers_preflight_to_root_stage(patched_installer, tmp_path):
+    import os as _os
+    import shutil as _shutil
+
+    cert, key = _pair(tmp_path, "good", "DNS:gw.example.com")
+    locked = tmp_path / "locked.key"
+    _shutil.copy(key, locked)
+    _os.chmod(locked, 0o000)
+    if _os.access(locked, _os.R_OK):
+        # running as root defeats file permissions; the deferral branch
+        # cannot be exercised - the failure mode is still covered by the
+        # post-root unreadable check in install.sh.
+        return
+    # Root-gate-disabled copy + --dry-run: the parse-time preflight
+    # DEFERS (non-root cannot read the material) instead of failing, and
+    # the run proceeds to the (harmless, read-only) plan.
+    proc = subprocess.run(
+        ["bash", str(patched_installer), "--dry-run",
+         "--cert", str(cert), "--key", str(locked), "--no-service"],
+        capture_output=True, text=True, timeout=120,
+        cwd=str(REPO),
+    )
+    # NOT a hard failure at parse time (non-root cannot read 0600 root
+    # material): the preflight defers and the plan is produced.
+    assert "re-runs as root" in _clean(proc.stderr)
+    assert "do NOT belong" not in _clean(proc.stderr)
+    assert "TLS mode       : manual" in proc.stdout
+
+
+def test_a2_preflight_runs_in_no_service_mode(tmp_path):
+    # --no-service installations get the same preflight (it is not gated
+    # on service registration).
+    good_cert, _ = _pair(tmp_path, "good", "DNS:gw.example.com")
+    _, other_key = _pair(tmp_path, "other", "DNS:other.example.com")
+    proc = run_installer(
+        "--cert", str(good_cert), "--key", str(other_key),
+        "--no-service", cwd=tmp_path,
+    )
+    assert proc.returncode != 0
+    assert "do NOT belong to each other" in _clean(proc.stderr)
+    assert "must run as root" not in proc.stderr
+
+
+def test_a2_preflight_admits_valid_pair_in_dry_run(patched_installer, tmp_path):
+    # End-to-end positive: a fully valid pair + matching --public-ip goes
+    # through the parse-time preflight AND the post-root stage-2 preflight
+    # (root check disabled in the patched copy) and produces the plan.
+    cert, key = _pair(tmp_path, "good", "DNS:gw.example.com,IP:127.0.0.1")
+    proc = subprocess.run(
+        ["bash", str(patched_installer), "--dry-run",
+         "--cert", str(cert), "--key", str(key),
+         "--public-ip", "127.0.0.1", "--no-service"],
+        capture_output=True, text=True, timeout=120,
+        cwd=str(REPO),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "TLS mode       : manual" in proc.stdout
+    assert "preflight OK" in _clean(proc.stdout + proc.stderr)
+    # Honest scope statement: the preflight must never claim a verified
+    # service startup.
+    assert "service startup is verified at the" in _clean(proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-v"]))

@@ -327,7 +327,13 @@ installation they select the IN-PLACE reconfiguration flow - v0.3.x behavior
                            (requires 'sudo uaeg pass' to have been run first)
   --domain DOMAIN        public DNS name; provisions Let's Encrypt via certbot
   --public-ip IP         public IP address (for display / self-signed SAN)
-  --cert FILE --key FILE operator-provided TLS certificate (manual mode)
+  --cert FILE --key FILE operator-provided TLS certificate pair (manual
+                         mode). The pair must MATCH (fullchain.pem + privkey.pem
+                         from ONE issuance); parse, key-match, expiry and
+                         SAN vs the configured host are validated BEFORE
+                         any installation mutation. Give the FULL CHAIN
+                         (fullchain.pem, not cert.pem). Complete tutorial:
+                         docs/TLS.md
   --self-signed          generate a self-signed certificate (default)
   --data-dir PATH        persistent data directory                  [/var/lib/uaeg]
   --config-dir PATH      configuration directory                    [/etc/uaeg]
@@ -419,6 +425,136 @@ to APPLY configuration changes to an existing installation use --repair."
 fi
 
 # ----------------------------------------------------------------------
+# Manual TLS preflight (A2, enterprise program 2026-12-13)
+# ----------------------------------------------------------------------
+# Full validation of an operator-provided certificate/key pair. It runs
+# at parse time (pre-root, pre-mutation: no privilege escalation, no apt,
+# no service stop, no file write has happened yet), again post-root before
+# the first installation mutation, and finally in the TLS provisioning
+# phase through the application's OWN tlsutil validator with the fully
+# resolved public host. It uses openssl ONLY (no venv/app dependency at
+# the early stages) and NEVER prints private-key material.
+#
+# $1 = the expected host ("" -> SAN validation deferred: the host may not be
+#      resolvable pre-mutation; the provisioning phase enforces it with the
+#      final resolved host via tlsutil, which compares IPv6 literals
+#      semantically - bash only compares textually and would false-reject
+#      equivalent IPv6 spellings, so IPv6 SANs are deferred on purpose).
+preflight_manual_tls() {
+  local host="${1:-}"
+
+  command -v openssl >/dev/null 2>&1 || {
+    warn "openssl is not available yet - the manual TLS preflight is deferred"
+    warn "to the TLS provisioning phase (after the OS packages are installed)."
+    warn "Nothing has been changed."
+    return 0
+  }
+  if [[ ! -r "$CERT_FILE" || ! -r "$KEY_FILE" ]]; then
+    if [[ $EUID -ne 0 ]]; then
+      warn "the certificate/key files are not readable as the current user -"
+      warn "the full manual TLS preflight re-runs as root BEFORE the first"
+      warn "installation mutation."
+      return 0
+    fi
+    # As root there is no "later" left: unreadable material is a failure.
+    [[ -r "$CERT_FILE" ]] || die "manual TLS preflight: certificate file is not readable: $CERT_FILE"
+    [[ -r "$KEY_FILE" ]]   || die "manual TLS preflight: private key file is not readable: $KEY_FILE"
+  fi
+
+  # 1) the certificate must parse as X.509 PEM
+  if ! openssl x509 -in "$CERT_FILE" -noout >/dev/null 2>&1; then
+    die "manual TLS preflight: cannot parse the certificate $CERT_FILE
+   - it is not a valid PEM certificate (an X.509 certificate in
+  -----BEGIN CERTIFICATE----- blocks; fullchain.pem is a valid input).
+  Recovery: check the file, or re-issue the certificate. NOTHING was changed.
+See docs/TLS.md for the certificate/key tutorial."
+  fi
+  # 2) the private key must parse (an unencrypted PEM key is expected:
+  #    UAEG does not unlock passphrase-protected keys)
+  if ! openssl pkey -in "$KEY_FILE" -noout >/dev/null 2>&1; then
+    die "manual TLS preflight: cannot parse the private key $KEY_FILE
+   - it is not a valid PEM private key (the service cannot load it at
+  startup either). Recovery: provide the correct key file
+  (privkey.pem from the same issuance as the certificate).
+  NOTHING was changed. See docs/TLS.md for the certificate/key tutorial."
+  fi
+  # 3) the pair must MATCH - the classic late failure: a valid certificate
+  #    beside the WRONG key only explodes when the service starts.
+  local cert_pub="" key_pub=""
+  cert_pub="$(openssl x509 -in "$CERT_FILE" -noout -pubkey 2>/dev/null | tr -d '\n' || true)"
+  key_pub="$(openssl pkey -in "$KEY_FILE" -pubout 2>/dev/null | tr -d '\n' || true)"
+  if [[ -z "$cert_pub" || -z "$key_pub" || "$cert_pub" != "$key_pub" ]]; then
+    die "manual TLS preflight: the certificate and the private key do NOT
+  belong to each other (their public keys differ):
+      certificate : $CERT_FILE
+      private key : $KEY_FILE
+  The service would refuse to start with this pair. fullchain.pem and
+  privkey.pem must come from the SAME issuance.
+  Recovery: provide the matching key (or certificate). NOTHING was changed.
+See docs/TLS.md for the certificate/key tutorial."
+  fi
+  # 4) expiry is a hard failure (the server fails closed on expired
+  #    manual material at startup)
+  if ! openssl x509 -in "$CERT_FILE" -noout -checkend 0 >/dev/null 2>&1; then
+    local notafter=""
+    notafter="$(openssl x509 -in "$CERT_FILE" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
+    die "manual TLS preflight: the certificate has EXPIRED
+  (notAfter=${notafter:-unknown}) - the service refuses to start with
+  expired material. Renew it ('certbot renew' or a new pair) and re-run.
+  NOTHING was changed."
+  fi
+  # 5) SAN coverage of the expected host, when the host is already known.
+  #    DNS: case-insensitive textual compare. IPv4: textual compare.
+  #    IPv6: DEFERRED to the tlsutil validator (semantic comparison - a
+  #    textual compare would false-reject equivalent spellings).
+  local san_mode="deferred"
+  if [[ -n "$host" ]]; then
+    if [[ "$host" == *:* ]]; then
+      say "manual TLS preflight: SAN vs IPv6 host is verified in the TLS"
+      say "provisioning phase (semantic IPv6 comparison via uaeg.tlsutil)"
+    else
+      local san_want="" san_entries="" entry="" san_found=0 is_ip=0
+      if [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        is_ip=1; san_want="ipaddress:$host"
+      else
+        san_want="dns:$host"
+      fi
+      san_entries="$(openssl x509 -in "$CERT_FILE" -noout -ext subjectAltName 2>/dev/null \
+                    | tail -n +2 | tr -d ' \t' | tr '\n' ',' | tr 'A-Z' 'a-z' || true)"
+      san_found=0
+      IFS=',' read -r -a san_arr <<<"$san_entries"
+      for entry in "${san_arr[@]}"; do
+        [[ -n "$entry" ]] || continue
+        if [[ "$entry" == "$san_want" ]]; then san_found=1; break; fi
+        # openssl prints 'IP Address:x' - normalized above to 'ipaddress:x'
+      done
+      if [[ $san_found -eq 0 ]]; then
+        die "manual TLS preflight: the certificate does not cover the configured
+  host '$host' (SAN: ${san_entries:-none}). Hosted MCP clients would fail
+  hostname verification with this combination.
+  Recovery: pass --public-ip/--domain matching the certificate's SAN, or
+  provide a certificate that covers '$host'. NOTHING was changed.
+See docs/TLS.md for the certificate/key tutorial."
+      fi
+      san_mode=$([[ $is_ip -eq 1 ]] && echo "IP" || echo "DNS")
+      san_mode="ok ($san_mode SAN matches '$host')"
+    fi
+  fi
+  # 6) private-key permission hygiene (advisory, never a blocker here:
+  #    the service runs as root and reads 0600 material).
+  local key_mode=""
+  key_mode="$(stat -c '%a' "$KEY_FILE" 2>/dev/null || true)"
+  [[ -n "$key_mode" ]] || key_mode="$(stat -f '%Lp' "$KEY_FILE" 2>/dev/null || true)"
+  if [[ "$key_mode" =~ ^[0-7]+$ ]] && (( (8#$key_mode & 044) != 0 )); then
+    warn "the private key $KEY_FILE is readable beyond its owner (mode $key_mode)"
+    warn "recommended: chmod 0600 $KEY_FILE"
+  fi
+  say "manual TLS preflight OK: parse, key match, expiry${host:+, SAN $san_mode}"
+  say "(preflight validates the files only - service startup is verified at the"
+  say " end of the installation)"
+}
+
+# ----------------------------------------------------------------------
 # TLS option contract (contract audit 2026-11-09). Everything below runs
 # BEFORE any mutation: no privilege escalation, no apt, no service stop, no
 # file write has happened yet. The canonical TLS interface is exactly:
@@ -442,6 +578,14 @@ if [[ $TLS_SRC_MANUAL -eq 1 ]]; then
   [[ -n "$CERT_FILE" && -n "$KEY_FILE" ]] || die "manual TLS requires BOTH --cert FILE and --key FILE (see --help)"
   [[ -f "$CERT_FILE" ]] || die "certificate file not found: $CERT_FILE"
   [[ -f "$KEY_FILE" ]] || die "key file not found: $KEY_FILE"
+  # A2 (enterprise program 2026-12-13): existence + parse are NOT enough.
+  # A mismatched pair, an expired or wrong-SAN certificate previously
+  # passed here and only failed when the service started - AFTER the
+  # application had been replaced and the service stopped. Full preflight
+  # now runs pre-mutation: with --public-ip the SAN is validated here
+  # already; otherwise SAN validation is deferred to the provisioning
+  # phase (with the final resolved host).
+  preflight_manual_tls "${PUBLIC_IP:-}"
 fi
 
 # P3 (audit 2026-12-13, F-08): paths with whitespace produce silently broken
@@ -991,6 +1135,29 @@ else
 fi
 
 say "UAEG installer starting"
+
+# ----------------------------------------------------------------------
+# A2 stage 2 (enterprise program 2026-12-13): the manual-TLS preflight
+# RE-RUNS as root BEFORE the first installation mutation (the upgrade
+# lock, the service stop, the application replacement). Running as root
+# it can also read 0600 material the parse-time pass could not. The
+# expected host is the best pre-mutation knowledge: --public-ip, else the
+# EXISTING configuration's public_host (upgrades), else deferred to the
+# TLS provisioning phase (which validates with the final resolved host
+# through the application's own tlsutil validator).
+# ----------------------------------------------------------------------
+if [[ $TLS_SRC_MANUAL -eq 1 ]]; then
+  _pf_host="${PUBLIC_IP:-}"
+  if [[ -z "$_pf_host" && -f "$CONFIG_DIR/config.json" ]]; then
+    _pf_host="$(grep -o '"public_host"[[:space:]]*:[[:space:]]*"[^"]*"' \
+                "$CONFIG_DIR/config.json" 2>/dev/null \
+                | head -1 | sed 's/.*:"\([^"]*\)"/\1/' || true)"
+    [[ "$_pf_host" == localhost ]] && _pf_host=""   # not a meaningful SAN target
+    [[ -n "$_pf_host" ]] && say "manual TLS preflight: using the existing configured host '$_pf_host' for SAN validation"
+  fi
+  preflight_manual_tls "${_pf_host:-}"
+fi
+
 if [[ ! -f "$SCRIPT_DIR/pyproject.toml" ]]; then
   # Standalone bootstrap (FR-002): this script was downloaded on its own
   # (checksum-verified by the operator); fetch the matching release source.
@@ -1709,10 +1876,48 @@ EOF
   fi
 elif [[ "$TLS_MODE" == "manual" ]]; then
   [[ -n "$CERT_FILE" && -n "$KEY_FILE" ]] || die "manual TLS requires both --cert and --key"
-  [[ -f "$CERT_FILE" ]] || die "certificate file not found: $CERT_FILE"
-  [[ -f "$KEY_FILE" ]] || die "key file not found: $KEY_FILE"
-  openssl x509 -in "$CERT_FILE" -noout >/dev/null 2>&1 || die "cannot parse certificate: $CERT_FILE"
-  openssl pkey -in "$KEY_FILE" -noout >/dev/null 2>&1 || die "cannot parse key: $KEY_FILE"
+  # A2 (enterprise program 2026-12-13): the parse-time and post-root bash
+  # preflights caught parse/pair/expiry (and SAN when the host was known
+  # pre-mutation). HERE the validation is performed by the application's
+  # OWN validator (uaeg.tlsutil.validate_manual_pair - the same module the
+  # server validates with at startup) against the FINAL resolved public
+  # host, including semantic IPv6 SAN comparison. Problems are fatal
+  # (die -> the rollback trap restores the previous state); notes are
+  # advisory warnings. Private-key material is never printed.
+  app_python - "$CERT_FILE" "$KEY_FILE" "$PUBLIC_HOST" <<'PY' \
+    || die "manual TLS preflight FAILED (see the message above) - NOTHING about the pair passed validation; fix the certificate/key (see docs/TLS.md) and re-run"
+import sys
+
+try:
+    from uaeg import tlsutil
+except ImportError:  # staged release predates the uaeg.tlsutil module
+    tlsutil = None
+
+cert, key, host = sys.argv[1], sys.argv[2], sys.argv[3]
+validator = getattr(tlsutil, "validate_manual_pair", None) if tlsutil else None
+if validator is None:
+    # The staged application is an OLDER release (pre enterprise program)
+    # without the shared validator. This installer must be able to install
+    # and repair every historical release, so it degrades gracefully: the
+    # bash-level preflight that already ran (parse, key match, expiry, SAN
+    # when the host was known pre-mutation) stands as the result.
+    print(
+        "manual TLS preflight: the staged application predates "
+        "tlsutil.validate_manual_pair - the bash-level preflight result "
+        "stands (parse, key match, expiry, and SAN where determinable)",
+        flush=True,
+    )
+    sys.exit(0)
+result = validator(cert, key, host)
+for note in result["notes"]:
+    print(f"MANUAL_TLS_NOTE: {note}", flush=True)
+if result["problems"]:
+    for problem in result["problems"]:
+        print(f"MANUAL_TLS_ERROR: {problem}", file=sys.stderr, flush=True)
+    sys.exit(1)
+print(f"manual TLS preflight OK (tlsutil, host={host}): parse, key match, "
+      "expiry, SAN validated", flush=True)
+PY
   say "using operator-provided certificate: $CERT_FILE"
 else
   # self-signed (generated now, reused later by the server)
