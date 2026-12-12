@@ -269,7 +269,14 @@ def cmd_jobs(args: argparse.Namespace) -> int:
             print(f"  {k:<12} {v}")
         return 0
     if action == "output":
-        # Read output files directly (operator-side inspection).
+        # C5 (audit 2026-12-12): the job_id MUST resolve to a known job.
+        # Previously it was joined into a filesystem path unchecked, so
+        # `uaeg jobs output ../../../../etc/shadow stdout` read arbitrary
+        # files (the MCP path always gated through the DB first).
+        job = store.get_job(args.job_id)
+        if not job:
+            print(f"error: unknown job_id: {args.job_id}")
+            return 1
         path = paths.jobs_dir() / args.job_id / args.stream
         if not path.exists():
             print(f"no {args.stream} recorded for job {args.job_id}")

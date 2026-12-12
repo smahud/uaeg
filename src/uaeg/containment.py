@@ -21,11 +21,53 @@ import logging
 import os
 import signal
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from .db import Store
 
 log = logging.getLogger("uaeg.containment")
+
+
+def _boot_time() -> float | None:
+    """Kernel boot time (epoch seconds) from /proc/stat, or None."""
+    try:
+        with open("/proc/stat", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    return None
+
+
+def _row_predates_current_boot(row: dict[str, Any]) -> bool:
+    """True when a DB row was written BEFORE the current kernel boot.
+
+    C2 (audit 2026-12-12): the in-server JobManager stamps a kernel boot id
+    per job precisely because PIDs are recycled across reboots. The CLI
+    containment path used to signal whatever PID the stale row carried -
+    after a reboot (or a crashed server whose rows were never reconciled),
+    `uaeg keys revoke` / `uaeg jobs cancel` could SIGTERM/SIGKILL an
+    UNRELATED, possibly root-owned process group. Rows whose timestamp
+    predates the current boot must never be signalled - they are marked
+    closed/interrupted instead (the server's own startup reconciliation
+    would reach the same state). When /proc is unavailable (or the row
+    carries no timestamp) the legacy behaviour is kept.
+    """
+    btime = _boot_time()
+    if btime is None:
+        return False
+    created = row.get("created_at") or row.get("started_at") or ""
+    if not created:
+        return False
+    try:
+        ts = datetime.fromisoformat(created)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts.timestamp() < btime
+    except ValueError:
+        return False
 
 
 def _kill_group(pid: int, grace_s: float = 1.5) -> None:
@@ -92,6 +134,17 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
 
     for session in res["sessions"]:
         pid = session.get("pid")
+        if _row_predates_current_boot(session):
+            # C2: stale row from a previous boot - never signal a recycled
+            # PID; just reconcile the status.
+            log.warning(
+                "containment: session %s predates the current boot - "
+                "marking closed WITHOUT signalling pid %s (pid recycling)",
+                session.get("session_id"), pid,
+            )
+            store.update_session(session["session_id"], status="closed", closed=True)
+            terminated_sessions += 1
+            continue
         if pid:
             try:
                 # SIGHUP first: the PTY session leader dies like on a
@@ -116,6 +169,16 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
         # the kill into 'interrupted'.
         store.update_job(job_id, "cancelled", exit_code=None, finished=True)
         pid = job.get("pid")
+        if _row_predates_current_boot(job):
+            # C2: stale row from a previous boot - never signal a recycled
+            # PID (see _row_predates_current_boot).
+            log.warning(
+                "containment: job %s predates the current boot - "
+                "status set to cancelled WITHOUT signalling pid %s (pid recycling)",
+                job_id, pid,
+            )
+            terminated_jobs += 1
+            continue
         if pid:
             _kill_group(pid, grace_s=0.6)
         terminated_jobs += 1
@@ -143,6 +206,14 @@ def cancel_job_standalone(store: Store, job_id: str) -> dict[str, Any] | None:
         return job
     store.update_job(job_id, "cancelled", exit_code=None, finished=True)
     pid = job.get("pid")
+    if _row_predates_current_boot(job):
+        # C2: stale row from a previous boot - never signal a recycled PID.
+        log.warning(
+            "containment: job %s predates the current boot - status set to "
+            "cancelled WITHOUT signalling pid %s (pid recycling)",
+            job_id, pid,
+        )
+        return store.get_job(job_id) or job
     if pid:
         _kill_group(pid, grace_s=0.8)
         # If the shim managed to write its exit file before dying, prefer
@@ -174,6 +245,15 @@ def kill_session_standalone(store: Store, session_id: str) -> dict[str, Any] | N
     if session["status"] != "open":
         return session
     pid = session.get("pid")
+    if _row_predates_current_boot(session):
+        # C2: stale row from a previous boot - never signal a recycled PID.
+        log.warning(
+            "containment: session %s predates the current boot - status set "
+            "to closed WITHOUT signalling pid %s (pid recycling)",
+            session_id, pid,
+        )
+        store.update_session(session_id, status="closed", closed=True)
+        return store.get_session(session_id) or session
     if pid:
         try:
             try:

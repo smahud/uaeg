@@ -46,6 +46,26 @@
 set -euo pipefail
 
 # ----------------------------------------------------------------------
+# Supported operating systems (v1.1.0, docs/OS_SUPPORT.md)
+#
+# The installer auto-detects the OS family and adapts EVERY system-level
+# step (dependency packages, python interpreter selection, service
+# manager, firewall helper, certbot source):
+#
+#   debian family : Debian 12/13 (+ older), Ubuntu 20.04+, Mint, ...
+#                   apt-get, systemd, ufw
+#   rhel family   : RHEL 8/9/10, Rocky, AlmaLinux, CentOS Stream,
+#                   Fedora, Amazon Linux - dnf/yum, systemd, firewalld
+#   alpine        : Alpine 3.19+ - apk, OpenRC
+#
+# Windows is in preparation only (docs/WINDOWS_SUPPORT.md): running this
+# script under Git Bash/MSYS/Cygwin is refused with a clear message.
+#
+# Existing Debian 12/13 installations keep their exact behavior: the
+# upgrade contract, paths, and service layout are unchanged.
+# ----------------------------------------------------------------------
+
+# ----------------------------------------------------------------------
 # Defaults
 # ----------------------------------------------------------------------
 MCP_PORT=3902
@@ -81,7 +101,7 @@ APP_BACKUP=""
 CONFIG_BACKUP=""
 # Release this installer belongs to (used for standalone bootstrap, FR-002).
 # Override the source version at runtime with: --version X.Y.Z or UAEG_VERSION=X.Y.Z
-UAEG_RELEASE_VERSION="1.0.0"
+UAEG_RELEASE_VERSION="1.1.0"
 FETCH_VERSION=""
 
 # ----------------------------------------------------------------------
@@ -106,6 +126,29 @@ INSTALLER_INTERFACE="1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF_FILE="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 SELF_SHA_BEFORE="$(sha256sum "$SELF_FILE" 2>/dev/null | awk '{print $1}' || echo unknown)"
+
+# Original command line, preserved verbatim (audit 2026-12-12, S1): the
+# argument-parsing loop below consumes "$@", so the sudo and systemd-run
+# re-execs MUST use this copy. Re-executing with an empty "$@" silently
+# turned read-only requests (e.g. `install.sh --check` as non-root) into
+# MUTATING default installs on existing installations.
+ORIGINAL_ARGS=("$@")
+
+# Interrupt handling (audit 2026-12-12, S12): bash does NOT run the EXIT
+# trap for an untrapped SIGTERM. Without these traps a `systemctl stop`-
+# triggered TERM (or an SSH hangup) mid-deploy would kill the installer
+# WITHOUT the rollback that the EXIT trap provides.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Standalone-install source staging (audit 2026-12-12, S25): the fetched
+# release tree must be removed on every exit path, not only the happy one.
+TMP_SRC=""
+cleanup_tmp_src() {
+  if [[ -n "${TMP_SRC:-}" && -d "$TMP_SRC" ]]; then rm -rf "$TMP_SRC"; fi
+  TMP_SRC=""
+  return 0
+}
 
 # Release channel (env overrides exist for mirrors and the contract test
 # suite; signature verification applies UNCONDITIONALLY).
@@ -189,8 +232,35 @@ confirm_ask() {
   return 1
 }
 
-ver_gt() {  # true when $1 > $2 (semver-ish); equal is NOT greater
-  [[ "$1" != "$2" && "$(printf '%s\n' "$1" "$2" | sort -V | sed -n 2p)" == "$1" ]]
+# ver_gt — true when $1 > $2 (X.Y.Z semver-ish); equal is NOT greater.
+#
+# Portable pure-bash implementation (audit 2026-12-12, S8): `sort -V` is a
+# GNU coreutils extension; BusyBox `sort` (Alpine) does not implement -V,
+# and a failing `sort -V` silently DISABLES the downgrade guard exactly
+# where it matters. This variant is prerelease-aware
+# (1.0.0rc1 < 1.0.0, mirroring semver instead of GNU sort -V).
+ver_gt() {
+  [[ "$1" != "$2" ]] || return 1
+  local a="$1" b="$2"
+  # Fall back to a plain string compare for anything that is not
+  # X.Y.Z[sep]extra - never silently report "not greater" for garbage.
+  if [[ ! ( "$a" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z.~-]|$) ) \
+     || ! ( "$b" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z.~-]|$) ) ]]; then
+    [[ "$a" > "$b" ]]
+    return
+  fi
+  local amaj amin apat apre bmaj bmin bpat bpre
+  [[ "$a" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([A-Za-z.~-].*)?$ ]]
+  amaj="${BASH_REMATCH[1]}"; amin="${BASH_REMATCH[2]}"; apat="${BASH_REMATCH[3]}"; apre="${BASH_REMATCH[4]}"
+  [[ "$b" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([A-Za-z.~-].*)?$ ]]
+  bmaj="${BASH_REMATCH[1]}"; bmin="${BASH_REMATCH[2]}"; bpat="${BASH_REMATCH[3]}"; bpre="${BASH_REMATCH[4]}"
+  if [[ "$amaj" != "$bmaj" ]]; then (( amaj > bmaj )); return; fi
+  if [[ "$amin" != "$bmin" ]]; then (( amin > bmin )); return; fi
+  if [[ "$apat" != "$bpat" ]]; then (( apat > bpat )); return; fi
+  # same release numbers: a prerelease sorts BELOW the plain release
+  if [[ -z "$apre" && -n "$bpre" ]]; then return 0; fi
+  if [[ -n "$apre" && -z "$bpre" ]]; then return 1; fi
+  [[ -n "$apre" && "$apre" > "$bpre" ]]
 }
 
 pyproject_version() {  # $1 = pyproject.toml path (prints version or nothing)
@@ -263,7 +333,8 @@ installation they select the IN-PLACE reconfiguration flow - v0.3.x behavior
   --config-dir PATH      configuration directory                    [/etc/uaeg]
   --install-dir PATH     application install directory              [/opt/uaeg]
   --no-service           install without registering systemd (containers/tests)
-  --open-firewall        open the MCP (and public dashboard, if any) port in ufw
+  --open-firewall        open the MCP (and public dashboard, if any) port in
+                         ufw (Debian family) or firewalld (RHEL family)
   --yes                  assume yes for all prompts (unattended)
 
 Environment:
@@ -379,7 +450,7 @@ fi
 if [[ $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1; then
     say "re-running as root via sudo..."
-    exec sudo "$0" "$@"
+    exec sudo "$0" "${ORIGINAL_ARGS[@]}"
   fi
   die "this installer must run as root (try: sudo ./install.sh)"
 fi
@@ -418,7 +489,7 @@ running from a file). Run it from an operator shell (SSH/console) instead.
   esac
   return 0
 }
-selfupdate_guard "$@"
+selfupdate_guard "${ORIGINAL_ARGS[@]}"
 
 # ----------------------------------------------------------------------
 # Existing-installation detection (for the unified dispatch only; the
@@ -448,29 +519,154 @@ if [[ -f "$DISPATCH_INSTALL_DIR/.uaeg-installed" ]] \
 fi
 
 # ----------------------------------------------------------------------
+# Service management (init-system abstraction, v1.1.0)
+#
+# Debian/RHEL families use systemd; Alpine uses OpenRC. Every service
+# operation goes through these helpers so the rest of the installer stays
+# init-system agnostic (docs/OS_SUPPORT.md).
+# --- SERVICE MANAGEMENT BEGIN ---
+INIT_SYSTEM="none"           # systemd | openrc | none
+SERVICE_UNIT_FILE=""         # systemd unit path (when systemd)
+OPENRC_INIT_FILE=""          # OpenRC init.d path (when OpenRC)
+
+detect_init_system() {
+  INIT_SYSTEM="none"; SERVICE_UNIT_FILE=""; OPENRC_INIT_FILE=""
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    INIT_SYSTEM="systemd"
+    SERVICE_UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+    [[ -f "$SERVICE_UNIT_FILE" ]] || SERVICE_UNIT_FILE="/lib/systemd/system/${SERVICE_NAME}.service"
+  elif command -v rc-service >/dev/null 2>&1 && [[ -d /etc/init.d ]]; then
+    INIT_SYSTEM="openrc"
+    OPENRC_INIT_FILE="/etc/init.d/${SERVICE_NAME}"
+  fi
+}
+
+svc_active() {          # 0 = the UAEG service is running
+  case "$INIT_SYSTEM" in
+    systemd) systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null ;;
+    openrc)  rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+svc_start()   { case "$INIT_SYSTEM" in systemd) systemctl start "$SERVICE_NAME";; openrc) rc-service "$SERVICE_NAME" start;; esac; }
+svc_stop()    { case "$INIT_SYSTEM" in systemd) systemctl stop "$SERVICE_NAME";; openrc)  rc-service "$SERVICE_NAME" stop;;  esac; }
+svc_restart() { case "$INIT_SYSTEM" in systemd) systemctl restart "$SERVICE_NAME";; openrc) rc-service "$SERVICE_NAME" restart;; esac; }
+svc_enable()  {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl enable "$SERVICE_NAME" >/dev/null ;;
+    openrc)  rc-update add "$SERVICE_NAME" default >/dev/null 2>&1 || true ;;
+  esac
+}
+service_installed() {    # unit/init-script registered?
+  case "$INIT_SYSTEM" in
+    systemd) [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" || -f "/lib/systemd/system/${SERVICE_NAME}.service" ]] ;;
+    openrc)  [[ -e "/etc/init.d/${SERVICE_NAME}" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+show_service_logs() {   # best-effort tail of the service logs (journal or file)
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+  elif [[ -f "/var/log/${SERVICE_NAME}.log" ]]; then
+    tail -n 30 "/var/log/${SERVICE_NAME}.log" || true
+  fi
+}
+
+write_systemd_unit() {  # $1=venv bin  $2=config file  $3=data dir
+  # UAEG_SYSTEMD_UNIT_DIR: test harness override (default: the real path)
+  local unit_dir="${UAEG_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  cat > "$unit_dir/${SERVICE_NAME}.service" <<ENDOFUNIT
+[Unit]
+Description=UAEG - Universal Agent Execution Gateway
+Documentation=https://github.com/smahud/uaeg
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# UAEG intentionally runs as root: authenticated agents receive full native
+# OS execution by design (PRD FR-010, FR-013). Do not harden-sandbox this
+# unit - that would break the product's core capability.
+User=root
+ExecStart=$1/uaeg serve
+Environment=UAEG_CONFIG=$2
+Environment=UAEG_DATA_DIR=$3
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+# Defense-in-depth for the SQLite -wal/-shm sidecars and job output files:
+# they are created by the service and must never be world-readable
+# (the application also chmods them; audit 2026-12-12, C1).
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+ENDOFUNIT
+  [[ "$unit_dir" == "/etc/systemd/system" ]] && systemctl daemon-reload
+}
+
+write_openrc_unit() {   # $1=venv bin  $2=config file  $3=data dir
+  # UAEG_OPENRC_INIT_DIR: test harness override (default: the real path)
+  local init_dir="${UAEG_OPENRC_INIT_DIR:-/etc/init.d}"
+  cat > "$init_dir/${SERVICE_NAME}" <<ENDOFUNIT
+#!/sbin/openrc-run
+
+description="UAEG - Universal Agent Execution Gateway"
+command="$1/uaeg"
+command_args="serve"
+command_background="yes"
+pidfile="/run/${SERVICE_NAME}.pid"
+output_log="/var/log/${SERVICE_NAME}.log"
+error_log="/var/log/${SERVICE_NAME}.log"
+supervise_daemon_args="--env UAEG_CONFIG=$2 --env UAEG_DATA_DIR=$3"
+
+depend() {
+  need net
+  after firewall
+}
+ENDOFUNIT
+  chmod 0755 "$init_dir/${SERVICE_NAME}"
+}
+# --- SERVICE MANAGEMENT END ---
+
+# ----------------------------------------------------------------------
 # Service-management commands (--start/--stop/--restart/--status)
 # ----------------------------------------------------------------------
 cmd_service() {
   local action="$1" rc=0
-  if ! command -v systemctl >/dev/null 2>&1; then
-    die "systemctl not found: --$action requires systemd. Containers and
---no-service installs should run the server directly:  uaeg serve"
+  if [[ "$INIT_SYSTEM" == "none" ]]; then
+    if command -v systemctl >/dev/null 2>&1 || command -v rc-service >/dev/null 2>&1; then
+      if [[ $IS_INSTALLED -eq 1 ]]; then
+        die "no ${SERVICE_NAME} service is registered (systemd unit or
+OpenRC script not found - installed with --no-service?). Start the server
+directly:
+  UAEG_CONFIG=$CONFIG_DIR/config.json UAEG_DATA_DIR=$DATA_DIR uaeg serve"
+      fi
+      die "UAEG is not installed. Install it first:  sudo bash install.sh"
+    fi
+    die "no supported init system (systemd or OpenRC) found: --$action
+requires one. Containers and --no-service installs should run the server
+directly:  uaeg serve"
   fi
-  local unit="/etc/systemd/system/${SERVICE_NAME}.service"
-  [[ -f "$unit" ]] || unit="/lib/systemd/system/${SERVICE_NAME}.service"
-  if [[ ! -f "$unit" ]]; then
+  if ! service_installed; then
     if [[ $IS_INSTALLED -eq 1 ]]; then
-      die "no systemd unit '${SERVICE_NAME}.service' found (installed with
---no-service?). Start the server directly:
+      die "no ${SERVICE_NAME} service registered (no systemd unit and no
+OpenRC script - installed with --no-service?). Start the server directly:
   UAEG_CONFIG=$CONFIG_DIR/config.json UAEG_DATA_DIR=$DATA_DIR uaeg serve"
     fi
     die "UAEG is not installed. Install it first:  sudo bash install.sh"
   fi
   case "$action" in
-    start)   say "starting ${SERVICE_NAME}"; systemctl start "$SERVICE_NAME" || rc=$? ;;
-    stop)    say "stopping ${SERVICE_NAME}"; systemctl stop "$SERVICE_NAME" || rc=$? ;;
-    restart) say "restarting ${SERVICE_NAME}"; systemctl restart "$SERVICE_NAME" || rc=$? ;;
-    status)  systemctl status "$SERVICE_NAME" --no-pager -l || rc=$? ;;
+    start)   say "starting ${SERVICE_NAME}"; svc_start || rc=$? ;;
+    stop)    say "stopping ${SERVICE_NAME}"; svc_stop || rc=$? ;;
+    restart) say "restarting ${SERVICE_NAME}"; svc_restart || rc=$? ;;
+    status)
+      case "$INIT_SYSTEM" in
+        systemd) systemctl status "$SERVICE_NAME" --no-pager -l || rc=$? ;;
+        openrc)  rc-service "$SERVICE_NAME" status || rc=$? ;;
+      esac
+      ;;
   esac
   if [[ "$action" == "status" ]]; then
     if command -v curl >/dev/null 2>&1; then
@@ -489,10 +685,12 @@ PY
       fi
     fi
   else
-    [[ $rc -eq 0 ]] && say "${SERVICE_NAME} ${action}: done" || warn "${SERVICE_NAME} ${action}: systemctl exited $rc"
+    [[ $rc -eq 0 ]] && say "${SERVICE_NAME} ${action}: done" || warn "${SERVICE_NAME} ${action}: service command exited $rc"
   fi
   exit "$rc"
 }
+
+detect_init_system
 
 # ----------------------------------------------------------------------
 # Embedded safe-upgrade bootstrap (mirrors upgrade.sh, interface v1)
@@ -651,7 +849,12 @@ run_bootstrap_mode() {  # $1 = upgrade | check | dry-run | rollback
     fi
     BOOTSTRAP_WORK="$(mktemp -d /tmp/uaeg-bootstrap.XXXXXX)"
     chmod 700 "$BOOTSTRAP_WORK"
-    trap bootstrap_cleanup EXIT INT TERM
+    # S22 (audit 2026-12-12): a signal handler that does not exit would
+    # resume the script with the workspace already deleted. INT/TERM must
+    # exit so the EXIT trap (bootstrap_cleanup) actually runs.
+    trap bootstrap_cleanup EXIT
+    trap 'bootstrap_cleanup; exit 130' INT
+    trap 'bootstrap_cleanup; exit 143' TERM
     mkdir -p "$BOOTSTRAP_WORK/trusted"
     printf '%s\n' "$_TRUSTED_KEY_1" > "$BOOTSTRAP_WORK/trusted/1.pub"
     printf '%s\n' "$_TRUSTED_KEY_2" > "$BOOTSTRAP_WORK/trusted/2.pub"
@@ -798,6 +1001,10 @@ Recovery:
   say "standalone installer: fetching UAEG v${VERSION} source from GitHub"
   command -v curl >/dev/null 2>&1 || die "curl is required for standalone installation"
   TMP_SRC="$(mktemp -d /tmp/uaeg-bootstrap.XXXXXX)"
+  # S25 (audit 2026-12-12): the EXIT trap releases the fetched tree on
+  # every exit path (replaced later by the rollback trap, which also
+  # calls cleanup_tmp_src).
+  trap cleanup_tmp_src EXIT
   TARBALL_URL="https://github.com/smahud/uaeg/archive/refs/tags/v${VERSION#v}.tar.gz"
   curl -fsSL "$TARBALL_URL" | tar -C "$TMP_SRC" -xz
   SCRIPT_DIR="$(echo "$TMP_SRC"/uaeg-*)"
@@ -930,47 +1137,201 @@ Recovery:
 }
 preflight_inplace_safety
 
-# OS check: Debian 12/13 supported; others need explicit confirmation.
-SUPPORTED_OS=1
-if [[ -r /etc/os-release ]]; then
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  if [[ "${ID:-}" != "debian" || "${VERSION_ID:-}" != "1"[23] ]]; then
-    SUPPORTED_OS=0
+# ----------------------------------------------------------------------
+# OS detection + package-manager abstraction (v1.1.0, docs/OS_SUPPORT.md)
+#
+# One installer, three Linux families. Every system-level step below is
+# selected from these two variables (OS_FAMILY + PKG_MANAGER), so adding a
+# distribution means mapping its /etc/os-release ID to a family - nothing
+# else. UAEG_OS_RELEASE_FILE lets tests point detection at fixtures.
+# --- OS DETECTION BEGIN (tests exercise the functions below) ---
+OS_FAMILY="unknown"          # debian | rhel | alpine | unknown
+OS_ID=""
+OS_VERSION_ID=""
+OS_PRETTY_NAME="unknown"
+PKG_MANAGER=""              # apt-get | dnf | yum | apk ("" for debian: direct)
+PYTHON_BIN=""               # selected >= 3.11 interpreter (select_python3)
+
+detect_os() {
+  local rel="${UAEG_OS_RELEASE_FILE:-/etc/os-release}"
+  OS_ID=""; OS_VERSION_ID=""; OS_PRETTY_NAME="unknown"
+  if [[ -r "$rel" ]]; then
+    # shellcheck disable=SC1090
+    . "$rel"
+    OS_ID="${ID:-unknown}"
+    OS_VERSION_ID="${VERSION_ID:-}"
+    OS_PRETTY_NAME="${PRETTY_NAME:-unknown}"
   fi
-else
-  SUPPORTED_OS=0
-fi
-if [[ $SUPPORTED_OS -eq 0 ]]; then
-  warn "unsupported or unrecognized OS (expected Debian 12/13): ${PRETTY_NAME:-unknown}"
-  if [[ $ASSUME_YES -eq 1 ]]; then
-    warn "continuing anyway (--yes)"
-  else
-    crc=0
-    confirm_ask "Continue anyway? [y/N] " || crc=$?
-    if [[ $crc -eq 1 ]]; then
-      die "aborted"
+  case "${ID:-}" in
+    debian|ubuntu|devuan|linuxmint|kali|raspbian|pop|astra) OS_FAMILY="debian" ;;
+    rhel|redhat|fedora|centos|rocky|almalinux|ol|amzn|amzn2|cloudlinux|virtuozzo|nobara|scientific|anolis|openeuler) OS_FAMILY="rhel" ;;
+    alpine) OS_FAMILY="alpine" ;;
+    *)
+      # ID_LIKE carries the ancestry on derivatives (e.g. "rhel fedora").
+      case " ${ID_LIKE:-} " in
+        *" debian "*|*" ubuntu "*) OS_FAMILY="debian" ;;
+        *" rhel "*|*" fedora "*|*" centos "*) OS_FAMILY="rhel" ;;
+        *" alpine "*) OS_FAMILY="alpine" ;;
+        *) OS_FAMILY="unknown" ;;
+      esac
+      ;;
+  esac
+  PKG_MANAGER=""
+  case "$OS_FAMILY" in
+    rhel)
+      if command -v dnf >/dev/null 2>&1; then PKG_MANAGER="dnf"
+      elif command -v yum >/dev/null 2>&1; then PKG_MANAGER="yum"
+      fi
+      ;;
+  esac
+}
+
+# Unsupported hosts get a clear, actionable refusal instead of a confusing
+# late failure (Windows support is in preparation: docs/WINDOWS_SUPPORT.md).
+detect_windows_or_unsupported() {
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      die "this is a Windows host (Git Bash / MSYS / Cygwin detected).
+Native Windows support (Windows 10/11) is in PREPARATION - see
+docs/WINDOWS_SUPPORT.md for the design and the WSL2 interim path.
+On Windows today: use WSL2 with a Debian, RHEL-family or Alpine
+distribution and run this installer inside it." ;;
+    Darwin)
+      die "macOS is not supported. Use a Linux VPS (Debian 12/13, RHEL 8+,
+Alpine 3.19+)." ;;
+  esac
+}
+
+# Package-manager wrappers. These are the ONLY places that invoke a
+# distro package manager (the CI installer job and the upgrade-contract
+# suite patch these functions to no-ops for hermetic runs).
+pkg_refresh() {
+  case "$OS_FAMILY" in
+    debian) DEBIAN_FRONTEND=noninteractive apt-get update -qq ;;
+    rhel)   $PKG_MANAGER makecache >/dev/null 2>&1 || true ;;
+    alpine) apk update --quiet >/dev/null ;;
+  esac
+}
+pkg_install() {  # packages...
+  case "$OS_FAMILY" in
+    debian) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null ;;
+    rhel)   $PKG_MANAGER install -y "$@" >/dev/null ;;
+    alpine) apk add --quiet "$@" >/dev/null ;;
+  esac
+}
+
+# select_python3: pick a >= 3.11 interpreter. RHEL 8/9 ship python3 = 3.6/
+# 3.9 by default but offer python3.11 / python3.12 / python3.13 AppStreams;
+# Debian 12+/Ubuntu 22.04+/Alpine 3.19+ default python3 already qualifies.
+select_python3() {
+  local candidates=(python3)
+  case "$OS_FAMILY" in
+    rhel|alpine) candidates+=(python3.13 python3.12 python3.11) ;;
+  esac
+  local c
+  for c in "${candidates[@]}"; do
+    command -v "$c" >/dev/null 2>&1 || continue
+    if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      PYTHON_BIN="$(command -v "$c")"
+      return 0
     fi
-    if [[ $crc -ne 0 ]]; then
-      die "no confirmation was received: stdin is not a terminal, there is no
+  done
+  # The system default is too old: install the distro's newer interpreter
+  # package (RHEL AppStreams cover every supported major).
+  if [[ "$OS_FAMILY" == "rhel" ]]; then
+    for c in python3.13 python3.12 python3.11; do
+      if pkg_install "$c" "$c-pip" 2>/dev/null; then
+        if command -v "$c" >/dev/null 2>&1 \
+           && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+          PYTHON_BIN="$(command -v "$c")"
+          return 0
+        fi
+      fi
+    done
+  fi
+  die "Python >= 3.11 is required (default python3: $(python3 --version 2>&1 || echo missing)).
+Install a supported interpreter on ${OS_PRETTY_NAME}:
+  Debian/Ubuntu : apt-get install python3 python3-venv
+  RHEL family   : dnf install python3.12 python3.12-pip   (or python3.11)
+  Alpine        : apk add python3 py3-pip"
+}
+
+# Base dependencies per family. git: the safe-upgrade updater stages every
+# release via git; iproute2: bind-address detection (`ip route get`, `ss`);
+# bash on Alpine: the default exec.shell (/bin/bash) and this installer.
+install_base_dependencies() {
+  say "installing system dependencies (OS family: $OS_FAMILY)"
+  pkg_refresh
+  case "$OS_FAMILY" in
+    debian)
+      pkg_install python3 python3-venv python3-pip openssl curl ca-certificates git
+      ;;
+    rhel)
+      pkg_install python3 python3-pip openssl curl ca-certificates git tar iproute2
+      ;;
+    alpine)
+      pkg_install bash python3 py3-pip openssl curl ca-certificates git tar iproute2
+      ;;
+  esac
+  select_python3
+}
+# --- OS DETECTION END ---
+
+detect_windows_or_unsupported
+detect_os
+
+case "$OS_FAMILY" in
+  debian|rhel|alpine)
+    say "detected OS: ${OS_PRETTY_NAME} (family: ${OS_FAMILY}${OS_VERSION_ID:+, version $OS_VERSION_ID})"
+    ;;
+  *)
+    warn "unsupported or unrecognized OS: ${OS_PRETTY_NAME} (id=${OS_ID:-unknown})"
+    warn "supported families: Debian-based, RHEL-based (Rocky/Alma/Fedora/...), Alpine 3.19+"
+    if [[ $ASSUME_YES -eq 1 ]]; then
+      warn "continuing anyway (--yes)"
+    else
+      crc=0
+      confirm_ask "Continue anyway? [y/N] " || crc=$?
+      if [[ $crc -eq 1 ]]; then
+        die "aborted"
+      fi
+      if [[ $crc -ne 0 ]]; then
+        die "no confirmation was received: stdin is not a terminal, there is no
 controlling terminal (/dev/tty), and no answer was piped in. Run the
 installer from an interactive terminal, or pass --yes."
+      fi
     fi
+    ;;
+esac
+
+install_base_dependencies
+
+# ----------------------------------------------------------------------
+# Upgrade/install lock (audit 2026-12-12, S11): two concurrent mutating
+# operations (operator SSH + an agent-initiated upgrade, or cron) would
+# interleave backups, fight over the venv and race the rollback logic.
+# The updater holds this lock and passes UAEG_UPGRADE_LOCK_HELD=1 to the
+# installer it launches, so the child does not deadlock against its parent.
+# ----------------------------------------------------------------------
+UPGRADE_LOCK_FILE="${UAEG_UPGRADE_LOCK:-/var/lock/uaeg-upgrade.lock}"
+acquire_upgrade_lock() {
+  [[ "${UAEG_UPGRADE_LOCK_HELD:-0}" == "1" ]] && return 0
+  command -v flock >/dev/null 2>&1 || return 0   # best-effort (busybox has flock)
+  local lockdir
+  lockdir="$(dirname "$UPGRADE_LOCK_FILE")"
+  if ! mkdir -p "$lockdir" 2>/dev/null; then UPGRADE_LOCK_FILE="/tmp/uaeg-upgrade.lock"; fi
+  # NOTE: the 2>/dev/null must be scoped to the GROUP. A bare
+  # `exec 9>file 2>/dev/null` would redirect fd 2 to /dev/null
+  # PERMANENTLY (exec redirections persist) - swallowing every later
+  # stderr message including the interactive confirmation prompts.
+  if ! { exec 9>"$UPGRADE_LOCK_FILE"; } 2>/dev/null; then return 0; fi
+  if ! flock -n 9; then
+    die "another UAEG install/upgrade appears to be running (lock: $UPGRADE_LOCK_FILE).
+If you are certain that none is, remove the lock file and retry."
   fi
-fi
-
-command -v python3 >/dev/null 2>&1 || die "python3 not found"
-PY_VERSION_OK=$(python3 - <<'PY'
-import sys
-print(1 if sys.version_info >= (3, 11) else 0)
-PY
-)
-[[ "$PY_VERSION_OK" == "1" ]] || die "python3 >= 3.11 required (found $(python3 --version))"
-
-say "installing system dependencies (python3-venv, openssl, curl)"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq python3 python3-venv openssl curl >/dev/null
+  say "acquired the install/upgrade lock ($UPGRADE_LOCK_FILE)"
+}
+acquire_upgrade_lock
 
 # ----------------------------------------------------------------------
 # Application installation (with upgrade rollback)
@@ -978,12 +1339,12 @@ apt-get install -y -qq python3 python3-venv openssl curl >/dev/null
 if [[ -d "$INSTALL_DIR" && -f "$INSTALL_DIR/.uaeg-installed" ]]; then
   UPGRADING=1
   say "existing installation found at $INSTALL_DIR - upgrading in place"
-  if [[ $NO_SERVICE -eq 0 ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  if [[ $NO_SERVICE -eq 0 ]] && svc_active; then
     SERVICE_WAS_ACTIVE=1
-    systemctl stop "$SERVICE_NAME" || true
+    svc_stop || true
     # v0.4.1: replacing application files under a live service must never
     # happen; a hung stop is a hard pre-mutation failure (was `|| true`).
-    if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    if svc_active; then
       die "could not stop the running '$SERVICE_NAME' service - refusing to
 replace application files under a live service. Investigate:
   systemctl status $SERVICE_NAME
@@ -998,6 +1359,7 @@ CONFIG_FILE="$CONFIG_DIR/config.json"
 # a stopped service, a half-replaced application or a reset configuration.
 rollback() {
   local status=$?
+  cleanup_tmp_src
   if [[ $status -ne 0 && $UPGRADING -eq 1 ]]; then
     warn "installation failed - rolling back to the previous working state"
     if [[ -n "$CONFIG_BACKUP" && -f "$CONFIG_BACKUP" && -f "$CONFIG_FILE" ]]; then
@@ -1016,8 +1378,8 @@ rollback() {
       fi
     fi
     if [[ $SERVICE_WAS_ACTIVE -eq 1 && $NO_SERVICE -eq 0 ]]; then
-      systemctl restart "$SERVICE_NAME" \
-        || warn "could not restart the previous service - start it manually: systemctl start $SERVICE_NAME"
+      svc_restart \
+        || warn "could not restart the previous service - start it manually:  uaeg serve (or the service manager command for ${INIT_SYSTEM})"
     fi
   fi
   exit $status
@@ -1030,19 +1392,43 @@ if [[ $UPGRADING -eq 1 ]]; then
   cp -a "$INSTALL_DIR" "$APP_BACKUP"
 fi
 
+# v1.1.0 (audit 2026-12-12, S13): deploy from a staged copy and PRUNE files
+# that no longer exist in the new source. The previous tar-only overlay
+# left files from older versions in $INSTALL_DIR (stale modules stayed
+# importable through the editable install). The .venv is explicitly
+# preserved: upgrades must never force a full venv rebuild.
 say "installing application to $INSTALL_DIR"
-mkdir -p "$INSTALL_DIR"
+STAGE_DIR="$(mktemp -d /tmp/uaeg-app-stage.XXXXXX)"
+chmod 0700 "$STAGE_DIR"
 tar -C "$SCRIPT_DIR" -cf - \
   --exclude=.git --exclude=.venv --exclude='*.egg-info' \
   --exclude=__pycache__ --exclude=.pytest_cache --exclude=dist --exclude=build \
-  . | tar -C "$INSTALL_DIR" -xf -
-touch "$INSTALL_DIR/.uaeg-installed"
-chmod -R go-w "$INSTALL_DIR"
+  . | tar -C "$STAGE_DIR" -xf -
+touch "$STAGE_DIR/.uaeg-installed"
+chmod -R go-w "$STAGE_DIR"
+mkdir -p "$INSTALL_DIR"
+LIST_DIR="$(mktemp -d /tmp/uaeg-app-lists.XXXXXX)"
+chmod 0700 "$LIST_DIR"
+( cd "$STAGE_DIR"   && find . -type f ! -name .uaeg-installed | LC_ALL=C sort ) > "$LIST_DIR/keep"
+( cd "$INSTALL_DIR" && find . -type f \
+    ! -path './.venv/*' ! -name '.uaeg-installed' | LC_ALL=C sort ) > "$LIST_DIR/have"
+# stale = present in the installation, absent from the new source
+comm -13 "$LIST_DIR/keep" "$LIST_DIR/have" | while IFS= read -r stale; do
+  rm -f "$INSTALL_DIR/$stale"
+done
+rm -rf "$LIST_DIR"
+# overlay (the venv, config and data are never part of the source tree)
+tar -C "$STAGE_DIR" -cf - . | tar -C "$INSTALL_DIR" -xf -
+rm -rf "$STAGE_DIR"
 
 VENV_DIR="$INSTALL_DIR/.venv"
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   say "creating virtualenv"
-  python3 -m venv "$VENV_DIR"
+  # PYTHON_BIN: the >= 3.11 interpreter selected per OS family
+  # (RHEL 8/9 default python3 is 3.6/3.9 - too old; select_python3 picked
+  # an AppStream interpreter there). An existing venv is never rebuilt
+  # here, preserving upgrades of already-working installations.
+  "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 say "installing python dependencies (pinned: mcp/starlette/uvicorn)"
 "$VENV_DIR/bin/pip" install --upgrade -q pip setuptools wheel
@@ -1180,16 +1566,32 @@ if [[ "$TLS_MODE" == "certbot" ]]; then
   if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE '(:|\])80$'; then
     die "port 80 is already in use; free it (or stop the listener) and re-run, or use --cert/--key"
   fi
-  apt-get install -y -qq certbot >/dev/null
+  if ! command -v certbot >/dev/null 2>&1; then
+    say "installing certbot (OS family: $OS_FAMILY)"
+    if ! pkg_install certbot; then
+      if [[ "$OS_FAMILY" == "rhel" ]]; then
+        # EPEL carries certbot on RHEL-family installs where the base
+        # repos do not (Rocky/Alma: epel-release; RHEL proper needs the URL).
+        say "certbot not in the base repos - enabling EPEL and retrying"
+        if ! pkg_install epel-release; then
+          $PKG_MANAGER install -y "https://dl.fedoraproject.org/pub/epel/epel-release-latest-${OS_VERSION_ID%%.*}.noarch.rpm" >/dev/null || true
+        fi
+        pkg_install certbot \
+          || die "certbot installation failed on ${OS_PRETTY_NAME}. Install certbot manually, then re-run (or use --cert/--key)."
+      else
+        die "certbot installation failed on ${OS_PRETTY_NAME}. Install certbot manually, then re-run (or use --cert/--key)."
+      fi
+    fi
+  fi
   if certbot certonly --standalone --non-interactive --agree-tos \
        --register-unsafely-without-email -d "$DOMAIN"; then
     say "certificate issued: /etc/letsencrypt/live/$DOMAIN/"
-    # restart UAEG on renewal
+    # restart UAEG on renewal (init-system aware, v1.1.0)
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
     cat > /etc/letsencrypt/renewal-hooks/deploy/uaeg.sh <<EOF
 #!/bin/sh
 # Reload UAEG with the renewed certificate (written by install.sh)
-systemctl restart uaeg || true
+systemctl restart uaeg 2>/dev/null || rc-service uaeg restart 2>/dev/null || true
 EOF
     chmod +x /etc/letsencrypt/renewal-hooks/deploy/uaeg.sh
   else
@@ -1315,38 +1717,31 @@ print(f"config written ({'preserved existing settings' if config_exists == '1' e
 PY
 
 # ----------------------------------------------------------------------
-# systemd service
+# systemd / OpenRC service registration (init-system aware, v1.1.0)
 # ----------------------------------------------------------------------
 if [[ $NO_SERVICE -eq 1 ]]; then
-  warn "--no-service: skipping systemd registration (start manually with: uaeg serve)"
+  warn "--no-service: skipping service registration (start manually with: uaeg serve)"
 else
-  say "installing systemd service"
-  cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
-[Unit]
-Description=UAEG - Universal Agent Execution Gateway
-Documentation=https://github.com/smahud/uaeg
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-# UAEG intentionally runs as root: authenticated agents receive full native
-# OS execution by design (PRD FR-010, FR-013). Do not harden-sandbox this
-# unit - that would break the product's core capability.
-User=root
-ExecStart=$VENV_DIR/bin/uaeg serve
-Environment=UAEG_CONFIG=$CONFIG_FILE
-Environment=UAEG_DATA_DIR=$DATA_DIR
-Restart=on-failure
-RestartSec=2
-TimeoutStopSec=20
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable "$SERVICE_NAME" >/dev/null
-  systemctl restart "$SERVICE_NAME"
+  case "$INIT_SYSTEM" in
+    systemd)
+      say "installing systemd service"
+      write_systemd_unit "$VENV_DIR/bin" "$CONFIG_FILE" "$DATA_DIR"
+      svc_enable
+      svc_restart
+      ;;
+    openrc)
+      say "installing OpenRC service: $OPENRC_INIT_FILE"
+      write_openrc_unit "$VENV_DIR/bin" "$CONFIG_FILE" "$DATA_DIR"
+      svc_enable
+      svc_restart
+      ;;
+    *)
+      warn "no supported init system (systemd or OpenRC) detected -"
+      warn "skipping service registration. Start the server manually:  uaeg serve"
+      warn "(re-run this installer on an init-system host to register the service)"
+      NO_SERVICE=1
+      ;;
+  esac
 fi
 
 # ----------------------------------------------------------------------
@@ -1394,7 +1789,7 @@ if [[ $NO_SERVICE -eq 0 ]]; then
   done
   if [[ $HEALTH_OK -eq 0 ]]; then
     warn "service did not become healthy in 30s"
-    journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+    show_service_logs
     die "installation incomplete - rolling back; inspect the logs above, fix the cause and re-run"
   fi
   say "health check passed"
@@ -1420,7 +1815,7 @@ if [[ $NO_SERVICE -eq 0 ]]; then
   done
   if [[ $DASH_OK -eq 0 ]]; then
     warn "the dashboard listener did not answer on ${DASH_PROBE_SCHEME}://${DASH_PROBE_HOST}:${EFFECTIVE_DASH_PORT}/login"
-    journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+    show_service_logs
     die "installation incomplete - the dashboard listener is not reachable on its effective bind; rolling back"
   fi
   say "dashboard listener verified: ${DASH_PROBE_SCHEME}://${DASH_PROBE_HOST}:${EFFECTIVE_DASH_PORT}"
@@ -1434,7 +1829,8 @@ if [[ -n "$APP_BACKUP" && -d "$APP_BACKUP" ]]; then
 fi
 
 # ----------------------------------------------------------------------
-# Firewall hints
+# Firewall hints (ufw on the Debian family, firewalld on the RHEL family;
+# v1.1.0 makes the hint - and the --open-firewall action - init-aware)
 # ----------------------------------------------------------------------
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
   if [[ $OPEN_FIREWALL -eq 1 ]]; then
@@ -1455,6 +1851,35 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
       *)
         warn "(the dashboard is LAN/loopback-private - do NOT open ${EFFECTIVE_DASH_PORT})" ;;
     esac
+  fi
+elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  if [[ $OPEN_FIREWALL -eq 1 ]]; then
+    say "opening MCP port $EFFECTIVE_MCP_PORT/tcp in firewalld"
+    firewall-cmd --permanent --add-port="${EFFECTIVE_MCP_PORT}/tcp" >/dev/null
+    case "$EFFECTIVE_DASH_BIND" in
+      0.0.0.0|::)
+        say "opening public dashboard port $EFFECTIVE_DASH_PORT/tcp in firewalld"
+        firewall-cmd --permanent --add-port="${EFFECTIVE_DASH_PORT}/tcp" >/dev/null ;;
+    esac
+    firewall-cmd --reload >/dev/null
+  else
+    warn "firewalld is active. Allow the MCP port yourself, e.g.:"
+    warn "    firewall-cmd --permanent --add-port=${EFFECTIVE_MCP_PORT}/tcp && firewall-cmd --reload"
+    case "$EFFECTIVE_DASH_BIND" in
+      0.0.0.0|::)
+        warn "The dashboard is public - also allow its port:"
+        warn "    firewall-cmd --permanent --add-port=${EFFECTIVE_DASH_PORT}/tcp && firewall-cmd --reload" ;;
+      *)
+        warn "(the dashboard is LAN/loopback-private - do NOT open ${EFFECTIVE_DASH_PORT})" ;;
+    esac
+  fi
+else
+  if [[ $OPEN_FIREWALL -eq 1 ]]; then
+    warn "no supported firewall (ufw / firewalld) detected - nothing was opened."
+    warn "If a firewall is active on this host, allow: tcp/${EFFECTIVE_MCP_PORT} (MCP)"
+  else
+    warn "no supported firewall (ufw / firewalld) detected. If a firewall is"
+    warn "active on this host, allow: tcp/${EFFECTIVE_MCP_PORT} (MCP)"
   fi
 fi
 
@@ -1478,7 +1903,10 @@ echo "  MCP endpoint : https://${EFFECTIVE_HOST}:${EFFECTIVE_MCP_PORT}/mcp"
 echo "  Config       : $CONFIG_FILE"
 echo "  Data         : $DATA_DIR"
 echo "  TLS mode     : $EFFECTIVE_TLS_MODE"
-[[ $NO_SERVICE -eq 0 ]] && echo "  Service      : systemctl status ${SERVICE_NAME}"
+case "$INIT_SYSTEM" in
+  systemd) [[ $NO_SERVICE -eq 0 ]] && echo "  Service      : systemctl status ${SERVICE_NAME}" ;;
+  openrc)  [[ $NO_SERVICE -eq 0 ]] && echo "  Service      : rc-service ${SERVICE_NAME} status" ;;
+esac
 echo
 echo "Next steps:"
 case "$EFFECTIVE_DASH_BIND" in

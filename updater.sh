@@ -90,6 +90,12 @@ SYSTEM_BOOTSTRAP="/usr/local/sbin/uaeg-upgrade"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-bash}")" && pwd)"
 
+# Original command line, preserved verbatim (audit 2026-12-12, S1): the
+# argument-parsing loop below consumes "$@", so the sudo and systemd-run
+# re-execs MUST use this copy. Re-executing with an empty "$@" silently
+# turned `updater.sh --check` (non-root) into a bare MUTATING upgrade.
+ORIGINAL_ARGS=("$@")
+
 # Runtime state (filled by detect_installation / during the run)
 VENV_PYTHON=""
 IS_INSTALLED=0
@@ -218,27 +224,36 @@ USAGE
 # ----------------------------------------------------------------------
 # Argument parsing
 # ----------------------------------------------------------------------
+need_value() {  # $1=option name, $2=remaining argc (incl. the option), $3=candidate
+  # S6 (audit 2026-12-12): same guard class as install.sh/upgrade.sh. A
+  # value-taking option that is last on the command line must fail with
+  # an actionable message instead of bash's raw "unbound variable".
+  if [[ "$2" -lt 2 || -z "${3:-}" || "$3" == -* ]]; then
+    die "option $1 requires a value (see --help)"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)             MODE="check"; shift ;;
     --dry-run)           MODE="dry-run"; shift ;;
     --rollback)          MODE="rollback"; shift ;;
-    --backup)            ROLLBACK_TARGET="$2"; shift 2 ;;
-    --version)           OPT_VERSION="$2"; shift 2 ;;
+    --backup)            need_value "$1" "$#" "${2:-}"; ROLLBACK_TARGET="$2"; shift 2 ;;
+    --version)           need_value "$1" "$#" "${2:-}"; OPT_VERSION="$2"; shift 2 ;;
     --main)              OPT_MAIN=1; shift ;;
-    --source)            OPT_SOURCE="$2"; shift 2 ;;
-    --installer)         OPT_INSTALLER="$2"; shift 2 ;;
-    --repo)              OPT_REPO="$2"; REPO_GIVEN=1; shift 2 ;;
+    --source)            need_value "$1" "$#" "${2:-}"; OPT_SOURCE="$2"; shift 2 ;;
+    --installer)         need_value "$1" "$#" "${2:-}"; OPT_INSTALLER="$2"; shift 2 ;;
+    --repo)              need_value "$1" "$#" "${2:-}"; OPT_REPO="$2"; REPO_GIVEN=1; shift 2 ;;
     --yes|-y)            ASSUME_YES=1; shift ;;
     --allow-downgrade)   ALLOW_DOWNGRADE=1; shift ;;
     --skip-smoke)        SKIP_SMOKE=1; shift ;;
-    --install-dir)       INSTALL_DIR="$2"; shift 2 ;;
-    --data-dir)          DATA_DIR="$2"; shift 2 ;;
-    --config-dir)        CONFIG_DIR="$2"; shift 2 ;;
-    --backups-dir)       BACKUPS_DIR="$2"; shift 2 ;;
-    --keep-backups)      KEEP_BACKUPS="$2"; [[ "$KEEP_BACKUPS" =~ ^[0-9]+$ ]] \
+    --install-dir)       need_value "$1" "$#" "${2:-}"; INSTALL_DIR="$2"; shift 2 ;;
+    --data-dir)          need_value "$1" "$#" "${2:-}"; DATA_DIR="$2"; shift 2 ;;
+    --config-dir)        need_value "$1" "$#" "${2:-}"; CONFIG_DIR="$2"; shift 2 ;;
+    --backups-dir)       need_value "$1" "$#" "${2:-}"; BACKUPS_DIR="$2"; shift 2 ;;
+    --keep-backups)      need_value "$1" "$#" "${2:-}"; KEEP_BACKUPS="$2"; [[ "$KEEP_BACKUPS" =~ ^[0-9]+$ ]] \
                            || die "--keep-backups must be a number >= 0"; shift 2 ;;
-    --service-name)      SERVICE_NAME="$2"; shift 2 ;;
+    --service-name)      need_value "$1" "$#" "${2:-}"; SERVICE_NAME="$2"; shift 2 ;;
     --no-service)        NO_SERVICE=1; shift ;;
     -h|--help)           usage; exit 0 ;;
     *)                   die "unknown option: $1 (see --help)" ;;
@@ -251,7 +266,7 @@ done
 if [[ $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1; then
     say "re-running as root via sudo..."
-    exec sudo "$0" "$@"
+    exec sudo "$0" "${ORIGINAL_ARGS[@]}"
   fi
   die "this script must run as root (try: sudo bash upgrade.sh)"
 fi
@@ -283,6 +298,9 @@ selfupdate_guard() {
          && [[ -n "${UAEG_UPDATER:-}" || -f "$UPDATER_SELF" ]]; then
         say "self-update: running inside the ${SERVICE_NAME}.service cgroup;"
         say "self-update: re-executing in a transient systemd scope so the upgrade survives the service stop"
+        # S1 (audit 2026-12-12): the guard forwards ITS ARGUMENTS verbatim;
+        # the caller passes ${ORIGINAL_ARGS[@]} because the parsing loop has
+        # already consumed "$@" by the time the guard runs.
         exec systemd-run --scope --quiet --unit="uaeg-selfupdate-$$" bash "$UPDATER_SELF" "$@"
       fi
       die "refusing to run a mutating upgrade from inside the ${SERVICE_NAME}.service
@@ -295,7 +313,7 @@ instead:  sudo bash install.sh    (nothing was changed)"
   esac
   return 0
 }
-selfupdate_guard "$@"
+selfupdate_guard "${ORIGINAL_ARGS[@]}"
 
 # ----------------------------------------------------------------------
 # systemd helpers (tolerant of hosts without systemd)
@@ -416,6 +434,7 @@ detect_installation() {
 read_state() {  # $1 = output file
   python3 - "$DATA_DIR/uaeg.db" "$CONFIG_FILE" "$DATA_DIR/dashboard-pass.json" > "$1" <<'PY'
 import hashlib, json, os, sqlite3, sys
+from pathlib import Path
 
 db_path, cfg_path, pass_path = sys.argv[1:4]
 state = {
@@ -428,7 +447,10 @@ state = {
 }
 if state["db_exists"]:
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        # S24 (audit 2026-12-12): Path.as_uri() escapes '?'/'#' in the data
+        # dir path (the previous f-string broke sqlite URI parsing on
+        # custom --data-dir values containing those characters).
+        con = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)
         try:
             state["quick_check"] = str(con.execute("PRAGMA quick_check").fetchone()[0])
         except sqlite3.DatabaseError as exc:
@@ -524,7 +546,8 @@ create_backup() {  # requires: make_backups, TS
     python3 - "$DATA_DIR/uaeg.db" "$BACKUP_DIR/data/uaeg.db" <<'PY' \
       || die "database backup failed - upgrade aborted, NOTHING was changed"
 import sqlite3, sys
-src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+from pathlib import Path
+src = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
 dst = sqlite3.connect(sys.argv[2])
 with dst:
     src.backup(dst)
@@ -558,6 +581,42 @@ PY
   BACKUP_MADE=1
 }
 
+restore_item() {  # $1 = backup source, $2 = live destination; 0 = restored
+  # S2 (audit 2026-12-12): the previous restore path did
+  #   rm -rf $DEST && cp -a $SRC $DEST
+  # A failed copy (ENOSPC - exactly the condition upgrades are prone to),
+  # a SIGKILL or a power loss between the rm and the completed cp left
+  # the live keys/TLS/password data GONE with the only copy in the backup.
+  # Rename-aside instead: the destination is moved atomically out of the
+  # way, the copy happens, and the aside copy is only removed after the
+  # copy succeeded. On failure the pre-restore state is moved back.
+  local bsrc="$1" dest="$2" aside=""
+  [[ -d "$bsrc" ]] || return 0
+  if [[ -e "$dest" ]]; then
+    aside="${dest}.restore-aside.$$"
+    if ! mv "$dest" "$aside" 2>/dev/null; then
+      warn "could not move the existing $dest aside - leaving it in place"
+      return 1
+    fi
+  fi
+  if cp -a "$bsrc" "$dest"; then
+    if [[ -n "$aside" ]]; then
+      safe_rm "$aside"
+    fi
+    return 0
+  fi
+  warn "restoring $bsrc into $dest FAILED"
+  safe_rm "$dest"
+  if [[ -n "$aside" ]]; then
+    if mv "$aside" "$dest"; then
+      warn "the pre-restore $dest was preserved (recovered)"
+    else
+      warn "CRITICAL: could not move $aside back to $dest - recover manually from: $aside"
+    fi
+  fi
+  return 1
+}
+
 restore_backup() {  # $1 = backup dir; restores data + config (+ app if present)
   local b="$1"
   [[ -n "$b" && -d "$b" ]] || die "backup not found: $b"
@@ -566,17 +625,23 @@ restore_backup() {  # $1 = backup dir; restores data + config (+ app if present)
   svc_stop
 
   if [[ -d "$b/app" ]]; then
-    safe_rm "$INSTALL_DIR"
-    cp -a "$b/app" "$INSTALL_DIR" && say "application restored" \
-      || warn "could not restore the application from $b/app - restore manually"
+    if restore_item "$b/app" "$INSTALL_DIR"; then
+      say "application restored"
+    else
+      warn "could not restore the application from $b/app - restore manually"
+    fi
   else
     warn "no application backup stored in this backup (data+config only)"
   fi
 
   if [[ -d "$b/data" ]]; then
-    safe_rm "$DATA_DIR"
-    cp -a "$b/data" "$DATA_DIR" && say "data restored ($DATA_DIR)" \
-      || warn "could not restore data from $b/data - restore manually (do NOT start the service yet)"
+    if restore_item "$b/data" "$DATA_DIR"; then
+      say "data restored ($DATA_DIR - keys, TLS material, password)"
+    else
+      warn "could not restore data from $b/data - recover from the
+restore-aside copy if one was left behind, or from $b/data (do NOT start
+the service until the data dir is complete)"
+    fi
   fi
 
   if [[ -d "$b/config" ]]; then
@@ -598,6 +663,23 @@ prune_backups() {  # keep the newest $KEEP_BACKUPS upgrade dirs (always >= 1:
     warn "retention: removing old backup $old (keep=$keep)"
     safe_rm "$old"
   done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | sort -r | tail -n +$((keep + 1)))
+  # S7 (audit 2026-12-12): the full app/ copy is retained ONLY in the
+  # NEWEST backup (a matched app+data+config pair for `--rollback`);
+  # older backups are data+config only - keeping app/ in every backup
+  # multiplied disk usage for no additional safety (an app is always
+  # re-installable from its immutable release tag).
+  local newest d
+  newest="$(latest_backup_dir)"
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    [[ "$d" == "$newest" ]] && continue
+    if [[ -d "$d/app" ]]; then
+      safe_rm "$d/app"
+      if [[ -f "$d/RECORD.json" ]]; then
+        record_set "$d/RECORD.json" "app_backup_retained=false" 2>/dev/null || true
+      fi
+    fi
+  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null)
 }
 
 # ----------------------------------------------------------------------
@@ -653,12 +735,75 @@ latest_backup_dir() {
 # ----------------------------------------------------------------------
 # Version helpers
 # ----------------------------------------------------------------------
-ver_gt() {  # true when $1 > $2 (semver-ish); equal is NOT greater
-  [[ "$1" != "$2" && "$(printf '%s\n' "$1" "$2" | sort -V | sed -n 2p)" == "$1" ]]
+# ver_gt — true when $1 > $2 (X.Y.Z semver-ish); equal is NOT greater.
+#
+# Portable pure-bash implementation (audit 2026-12-12, S8): `sort -V` is a
+# GNU coreutils extension; BusyBox `sort` (Alpine) does not implement -V,
+# and a failing `sort -V` silently DISABLES the downgrade guard exactly
+# where it matters. This variant is prerelease-aware
+# (1.0.0rc1 < 1.0.0, mirroring semver instead of GNU sort -V).
+ver_gt() {
+  [[ "$1" != "$2" ]] || return 1
+  local a="$1" b="$2"
+  # Fall back to a plain string compare for anything that is not
+  # X.Y.Z[sep]extra - never silently report "not greater" for garbage.
+  if [[ ! ( "$a" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z.~-]|$) ) \
+     || ! ( "$b" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z.~-]|$) ) ]]; then
+    [[ "$a" > "$b" ]]
+    return
+  fi
+  local amaj amin apat apre bmaj bmin bpat bpre
+  [[ "$a" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([A-Za-z.~-].*)?$ ]]
+  amaj="${BASH_REMATCH[1]}"; amin="${BASH_REMATCH[2]}"; apat="${BASH_REMATCH[3]}"; apre="${BASH_REMATCH[4]}"
+  [[ "$b" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([A-Za-z.~-].*)?$ ]]
+  bmaj="${BASH_REMATCH[1]}"; bmin="${BASH_REMATCH[2]}"; bpat="${BASH_REMATCH[3]}"; bpre="${BASH_REMATCH[4]}"
+  if [[ "$amaj" != "$bmaj" ]]; then (( amaj > bmaj )); return; fi
+  if [[ "$amin" != "$bmin" ]]; then (( amin > bmin )); return; fi
+  if [[ "$apat" != "$bpat" ]]; then (( apat > bpat )); return; fi
+  # same release numbers: a prerelease sorts BELOW the plain release
+  if [[ -z "$apre" && -n "$bpre" ]]; then return 0; fi
+  if [[ -n "$apre" && -z "$bpre" ]]; then return 1; fi
+  [[ -n "$apre" && "$apre" > "$bpre" ]]
+}
+
+# latest_version_tag: read vX.Y.Z tags on stdin, print the highest one
+# (portable `sort -V | tail -1` replacement, S8).
+latest_version_tag() {
+  local best="" t
+  while IFS= read -r t; do
+    [[ -n "$t" ]] || continue
+    if [[ -z "$best" ]] || ver_gt "${t#v}" "${best#v}"; then best="$t"; fi
+  done
+  [[ -n "$best" ]] && printf '%s\n' "$best"
+  return 0
 }
 
 pyproject_version() {  # $1 = source dir
   sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$1/pyproject.toml" 2>/dev/null | head -1
+}
+
+# ----------------------------------------------------------------------
+# Install/upgrade lock (S11, audit 2026-12-12): two concurrent mutating
+# operations (operator SSH + an agent-initiated upgrade, cron, ...) would
+# interleave backups and fight over the venv. install.sh inherits the
+# lock via UAEG_UPGRADE_LOCK_HELD=1 and skips re-locking (no deadlock).
+# ----------------------------------------------------------------------
+UPGRADE_LOCK_FILE="${UAEG_UPGRADE_LOCK:-/var/lock/uaeg-upgrade.lock}"
+acquire_upgrade_lock() {
+  command -v flock >/dev/null 2>&1 || return 0   # best-effort (busybox has flock)
+  local lockdir
+  lockdir="$(dirname "$UPGRADE_LOCK_FILE")"
+  if ! mkdir -p "$lockdir" 2>/dev/null; then UPGRADE_LOCK_FILE="/tmp/uaeg-upgrade.lock"; fi
+  # NOTE: the 2>/dev/null must be scoped to the GROUP. A bare
+  # `exec 9>file 2>/dev/null` would redirect fd 2 to /dev/null
+  # PERMANENTLY (exec redirections persist) - swallowing every later
+  # stderr message including the interactive confirmation prompts.
+  if ! { exec 9>"$UPGRADE_LOCK_FILE"; } 2>/dev/null; then return 0; fi
+  if ! flock -n 9; then
+    die "another UAEG install/upgrade is already running (lock: $UPGRADE_LOCK_FILE).
+If you are certain that none is, remove the lock file and retry."
+  fi
+  say "acquired the install/upgrade lock ($UPGRADE_LOCK_FILE)"
 }
 
 # ----------------------------------------------------------------------
@@ -689,13 +834,10 @@ resolve_repo_url() {
 resolve_target_ref() {
   resolve_repo_url
   if [[ -n "$OPT_SOURCE" ]]; then return 0; fi   # --source decides the target, no ref needed
-  # Bootstrap-invoked: the target release was chosen and VERIFIED by the
-  # bootstrap from the signed manifest - honor it exactly.
-  if [[ $BOOTSTRAP_MODE -eq 1 && -n "${UAEG_RELEASE_TAG:-}" ]]; then
-    TARGET_REF="${UAEG_RELEASE_TAG#v}"
-    TARGET_REF="v$TARGET_REF"
-    return 0
-  fi
+  # S5 (audit 2026-12-12): explicit operator flags WIN over the bootstrap
+  # environment. Previously `upgrade.sh --main` was silently ignored (the
+  # bootstrap had already resolved the LATEST RELEASE and exported
+  # UAEG_RELEASE_TAG, which was honored before OPT_MAIN).
   if [[ -n "$OPT_VERSION" ]]; then
     TARGET_REF="v${OPT_VERSION#v}"
     return 0
@@ -704,12 +846,20 @@ resolve_target_ref() {
     TARGET_REF="origin/main"
     return 0
   fi
+  # Bootstrap-invoked: the target release was chosen and VERIFIED by the
+  # bootstrap from the signed manifest - honor it exactly.
+  if [[ $BOOTSTRAP_MODE -eq 1 && -n "${UAEG_RELEASE_TAG:-}" ]]; then
+    TARGET_REF="${UAEG_RELEASE_TAG#v}"
+    TARGET_REF="v$TARGET_REF"
+    return 0
+  fi
   # Latest tag straight from the REMOTE (network truth, read-only).
+  # latest_version_tag is a portable replacement for `sort -V` (S8).
   TARGET_REF="$(timeout 30 git ls-remote --tags --refs "$REPO_URL" 'v*' 2>/dev/null \
-                | awk -F/ '{print $NF}' | sort -V | tail -1 || true)"
+                | awk -F/ '{print $NF}' | latest_version_tag || true)"
   if [[ -z "$TARGET_REF" && -d "$SCRIPT_DIR/.git" ]]; then
     # offline fallback: local tags may be stale - say so explicitly
-    TARGET_REF="$(git -C "$SCRIPT_DIR" tag -l 'v[0-9]*' | sort -V | tail -1)"
+    TARGET_REF="$(git -C "$SCRIPT_DIR" tag -l 'v[0-9]*' | latest_version_tag)"
     [[ -n "$TARGET_REF" ]] && warn "ls-remote failed - using the local tag (possibly stale): $TARGET_REF"
   fi
   if [[ -z "$TARGET_REF" ]]; then
@@ -796,7 +946,7 @@ Available tags: git ls-remote --tags $REPO_URL" "$tolerance"
 # Post-upgrade verification (contract U-4)
 # ----------------------------------------------------------------------
 verify_upgrade() {  # $1 = before-state.json ; returns 0 when everything passes
-  local before="$1" after="$BACKUP_DIR/after-state.json" fails=0
+  local before="$1" after="$BACKUP_DIR/after-state.json"
 
   # 1) the new version is actually installed and importable
   local new_version=""
@@ -841,16 +991,15 @@ verify_upgrade() {  # $1 = before-state.json ; returns 0 when everything passes
       UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
         "$INSTALL_DIR/.venv/bin/uaeg" serve >"$smoke_log" 2>&1 &
       smoke_pid=$!
-      local healthy=0 i
-      for i in $(seq 1 25); do
+      local healthy=0
+      for _ in $(seq 1 25); do
         if curl -sk --max-time 2 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null | grep -q '"ok"'; then
           healthy=1; break
         fi
         sleep 1
       done
       kill "$smoke_pid" 2>/dev/null || true
-      local w
-      for w in 1 2 3 4 5; do
+      for _ in 1 2 3 4 5; do
         kill -0 "$smoke_pid" 2>/dev/null || break
         sleep 1
       done
@@ -970,15 +1119,15 @@ perform_rollback() {
       UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
         "$INSTALL_DIR/.venv/bin/uaeg" serve >"$BACKUP_DIR/rollback-smoke.log" 2>&1 &
       local rsmoke_pid=$!
-      local rhealthy=0 ri
-      for ri in $(seq 1 20); do
+      local rhealthy=0
+      for _ in $(seq 1 20); do
         if curl -sk --max-time 2 "https://127.0.0.1:${mcp_port_rb}/healthz" 2>/dev/null | grep -q '"ok"'; then
           rhealthy=1; break
         fi
         sleep 1
       done
       kill "$rsmoke_pid" 2>/dev/null || true
-      for ri in 1 2 3 4 5; do kill -0 "$rsmoke_pid" 2>/dev/null || break; sleep 1; done
+      for _ in 1 2 3 4 5; do kill -0 "$rsmoke_pid" 2>/dev/null || break; sleep 1; done
       kill -9 "$rsmoke_pid" 2>/dev/null || true
       wait "$rsmoke_pid" 2>/dev/null || true
       if [[ $rhealthy -eq 1 ]]; then
@@ -1072,16 +1221,26 @@ run_check() {
     echo "  dashboard pw   : $(state_field "$st" "s['password_configured']")"
     rm -f "$st"
   fi
+
   echo
   printf '\033[1mUpgrade history\033[0m\n'
   local last
   last="$(latest_backup_dir)"
   if [[ -n "$last" && -f "$last/RECORD.json" ]]; then
-    python3 -c "
-import json
-r = json.load(open('$last/RECORD.json'))
-print(f\"  latest         : {r.get('finished_at','?')}  {r.get('from_version','?')} -> {r.get('to_version','?')}  result={r.get('result','?')}\")
-"
+    # S14 (audit 2026-12-12): pass the path as argv instead of interpolating
+    # it into the python source (breaks on quotes; injection-shaped).
+    local fin from to res
+    read -r fin from to res < <(python3 - "$last/RECORD.json" <<'PY'
+import json, sys
+try:
+    r = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(r.get("finished_at", "?"), r.get("from_version", "?"),
+          r.get("to_version", "?"), r.get("result", "?"))
+except Exception:
+    print("?", "?", "?", "?")
+PY
+)
+    echo "  latest         : $fin  $from -> $to  result=$res"
   else
     echo "  (no recorded upgrade history yet)"
   fi
@@ -1112,6 +1271,7 @@ print(f\"  latest         : {r.get('finished_at','?')}  {r.get('from_version','?
 # ----------------------------------------------------------------------
 run_rollback() {
   [[ $IS_INSTALLED -eq 1 ]] || die "no UAEG installation detected - nothing to roll back"
+  acquire_upgrade_lock   # mutating: a concurrent upgrade/rollback must not interleave
   local target="$ROLLBACK_TARGET"
   if [[ -z "$target" ]]; then
     target="$(latest_backup_dir)"
@@ -1126,12 +1286,18 @@ run_rollback() {
   echo
   printf '\033[1mManual rollback\033[0m\n'
   echo "  backup   : $target"
+  local bk_from="?" bk_to="?" bk_result="?"
   if [[ -f "$target/RECORD.json" ]]; then
-    python3 -c "
-import json
-r = json.load(open('$target/RECORD.json'))
-print(f\"  from     : {r.get('from_version','?')} -> {r.get('to_version','?')}  result={r.get('result','?')}\")
-"
+    read -r bk_from bk_to bk_result < <(python3 - "$target/RECORD.json" <<'PY'
+import json, sys
+try:
+    r = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(r.get("from_version", "?"), r.get("to_version", "?"), r.get("result", "?"))
+except Exception:
+    print("?", "?", "?")
+PY
+)
+    echo "  from     : $bk_from -> $bk_to  result=$bk_result"
   fi
   echo "  app      : $([[ -d "$target/app" ]] && echo 'restored too' || echo 'NOT stored (data+config only)')"
   if [[ ! -d "$target/app" && -f "$target/RECORD.json" ]]; then
@@ -1168,9 +1334,38 @@ rollback from an interactive terminal, or pass --yes. Nothing was changed."
       || warn "could not record the manual-rollback event in RECORD.json"
   fi
 
-  say "rollback complete. Verification:"
-  UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
-    "$INSTALL_DIR/.venv/bin/uaeg" doctor 2>/dev/null || warn "uaeg doctor reports issues - check manually"
+  # S7 (audit 2026-12-12): post-restore verification - the manual rollback
+  # path previously performed NO verification at all (in contrast to the
+  # automatic rollback), and warn about the app/data version skew when the
+  # backup stores no app copy (data restored under a NEWER application).
+  local restored_ok=1 check_json="$target/rollback-state.json"
+  read_state "$check_json"
+  if [[ -x "$INSTALL_DIR/.venv/bin/uaeg" ]]; then
+    local v_after
+    v_after="$(UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
+      "$INSTALL_DIR/.venv/bin/uaeg" version 2>/dev/null | awk '{print $2}' || true)"
+    echo "  app      : v${v_after:-unknown}"
+    if [[ "$bk_from" != "?" && -n "$v_after" && "$v_after" != "$bk_from" ]]; then
+      warn "version skew: the backup holds the data of v$bk_from but the
+installed application is v$v_after. Prefer restoring a backup that includes
+its app copy (the newest backup always does since v1.1.0), or re-install
+v$bk_from from its immutable tag first and re-run --rollback."
+      restored_ok=0
+    fi
+  fi
+  if [[ "$(state_field "$check_json" "s['quick_check']")" != "ok" ]]; then
+    warn "restored database quick_check: $(state_field "$check_json" "s['quick_check']")"
+    restored_ok=0
+  fi
+  if [[ $NO_SERVICE -eq 0 ]]; then
+    if svc_active; then
+      say "rollback verified: service active again"
+    else
+      warn "rollback: service not active - start manually: systemctl start $SERVICE_NAME"
+      restored_ok=0
+    fi
+  fi
+  [[ $restored_ok -eq 1 ]] && say "rollback complete and verified."
   echo
   echo "  service : systemctl status $SERVICE_NAME"
   echo "  keys    : sudo uaeg keys list"
@@ -1246,19 +1441,41 @@ If this is intentional: sudo bash upgrade.sh --version $TARGET_VERSION --allow-d
     say "the target version equals the installed one (v$CUR_VERSION) - continuing as a re-install/repair"
   fi
 
-  # ---- disk space guard ---------------------------------------------------
-  local need_kb=51200 app_kb=0 data_kb=0 avail_kb=0
-  if [[ -d "$INSTALL_DIR" ]]; then
-    app_kb="$(du -sk "$INSTALL_DIR" 2>/dev/null | awk '{print $1}')" || app_kb=0
-  fi
-  if [[ -d "$DATA_DIR" ]]; then
-    data_kb="$(du -sk "$DATA_DIR" 2>/dev/null | awk '{print $1}')" || data_kb=0
-  fi
-  avail_kb="$(df -Pk "$BACKUP_ROOT" 2>/dev/null | awk 'NR==2{print $4}')"
-  need_kb=$(( (app_kb + data_kb) * 12 / 10 + 51200 ))
-  if [[ ! "$avail_kb" =~ ^[0-9]+$ ]] || [[ "$avail_kb" -lt "$need_kb" ]]; then
-    die "insufficient disk space for the backup in $BACKUP_ROOT: need ~$((need_kb / 1024)) MiB, available $((avail_kb / 1024)) MiB"
-  fi
+  # ---- disk space guard (S10, audit 2026-12-12) --------------------------
+  # One upgrade writes roughly: the updater backup (app+data+config) under
+  # BACKUP_ROOT, install.sh's own application backup on INSTALL_DIR's
+  # filesystem, the staged source clone under /tmp, and the rebuilt venv
+  # contents. Check each filesystem that will carry a copy with a realistic
+  # estimate (previously: 1.2x of the total, checked on the backup root only
+  # - underestimating exactly the ENOSPC condition that turns restores into
+  # data loss).
+  local app_kb=0 data_kb=0
+  [[ -d "$INSTALL_DIR" ]] && app_kb="$(du -sk "$INSTALL_DIR" 2>/dev/null | awk '{print $1}')"
+  [[ -d "$DATA_DIR" ]] && data_kb="$(du -sk "$DATA_DIR" 2>/dev/null | awk '{print $1}')"
+  check_fs_kb() {  # $1 = path on the filesystem, $2 = required kb, $3 = label
+    [[ -e "$1" ]] || return 0   # not created yet: nothing to check
+    local avail
+    avail="$(df -Pk "$1" 2>/dev/null | awk 'NR==2{print $4}')"
+    if [[ ! "$avail" =~ ^[0-9]+$ ]] || [[ "$avail" -lt "$2" ]]; then
+      die "insufficient disk space on $3 ($1): need ~$(( $2 / 1024 )) MiB, available $(( ${avail:-0} / 1024 )) MiB"
+    fi
+  }
+  check_fs_kb "$BACKUP_ROOT" "$(( app_kb + data_kb + 51200 ))" "the backup filesystem"
+  check_fs_kb "$INSTALL_DIR" "$(( app_kb * 2 + 51200 ))" "the install filesystem"
+  check_fs_kb "${TMPDIR:-/tmp}" "102400" "the staging filesystem (/tmp)"
+
+  # ---- concurrency lock (S11) ----------------------------------------
+  acquire_upgrade_lock
+  export UAEG_UPGRADE_LOCK_HELD=1
+
+  # ---- interrupted-restore detection (S2 follow-up) ----------------------
+  # A SIGKILL / power loss during restore_backup can leave a
+  # <dir>.restore-aside.<pid> sibling holding the pre-restore copy.
+  local leftover
+  while IFS= read -r leftover; do
+    warn "interrupted restore detected: $leftover"
+    warn "verify its contents, then move it back manually or remove it"
+  done < <(ls -d "$DATA_DIR".restore-aside-* "$INSTALL_DIR".restore-aside-* 2>/dev/null || true)
 
   # ---- plan + confirm -------------------------------------------------------
   local n_keys
@@ -1337,8 +1554,14 @@ an unattended upgrade. Nothing was changed."
     "verification=all-checks-passed" \
     "service_active_after=$(svc_active && echo true || echo false)"
   if [[ -d "$BACKUP_DIR/app" ]]; then
-    safe_rm "$BACKUP_DIR/app"
-    record_set "$BACKUP_DIR/RECORD.json" "app_backup_retained=false"
+    # S7 (audit 2026-12-12): KEEP the app copy in the newest backup so a
+    # manual --rollback restores a matched app+data+config pair (the
+    # previous deletion left every retained backup data-only, so a later
+    # rollback restored OLD data under the NEW app - the exact version-skew
+    # class of the documented 2026-11-08 incident). prune_backups removes
+    # app/ from all older backups.
+    record_set "$BACKUP_DIR/RECORD.json" "app_backup_retained=true"
+    say "full rollback pair retained: $BACKUP_DIR/app"
   fi
   cache_updater
   refresh_system_bootstrap

@@ -46,6 +46,12 @@
 #
 set -uo pipefail
 
+# Original command line, preserved verbatim (audit 2026-12-12, S1): the
+# argument-parsing loop below consumes "$@", so the sudo re-exec MUST use
+# this copy. Re-executing with an empty "$@" silently turned
+# `upgrade.sh --check` (non-root) into a bare MUTATING upgrade.
+ORIGINAL_ARGS=("$@")
+
 # ----------------------------------------------------------------------
 # Bootstrap identity (bumped ONLY for trust-key rotation or an interface
 # break - never for routine releases; see docs/BOOTSTRAP.md).
@@ -148,7 +154,6 @@ USAGE
 # ----------------------------------------------------------------------
 BOOT_MODE="upgrade"          # upgrade | check | dry-run | rollback | info
 OPT_VERSION=""
-OPT_MAIN=0
 OPT_SOURCE=""
 FORWARD_ARGS=()
 
@@ -168,9 +173,19 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)          BOOT_MODE="check"; shift ;;
     --dry-run)        BOOT_MODE="dry-run"; shift ;;
-    --rollback)       BOOT_MODE="rollback"; FORWARD_ARGS+=("$1"); shift ;;
+    --rollback)
+      # S4 (audit 2026-12-12): the documented `--rollback [ID]` interface.
+      # Previously only the literal flag was forwarded; an ID argument fell
+      # through to the catch-all and reached the updater as a bare
+      # positional, which refused it with "unknown option".
+      BOOT_MODE="rollback"
+      if [[ $# -ge 2 && "$2" != -* ]]; then
+        FORWARD_ARGS+=("--backup" "$2")
+        shift
+      fi
+      FORWARD_ARGS+=("$1"); shift ;;
     --version)        need_value "$1" "$#" "${2:-}"; OPT_VERSION="${2#v}"; FORWARD_ARGS+=("$1" "$2"); shift 2 ;;
-    --main)           OPT_MAIN=1; FORWARD_ARGS+=("$1"); shift ;;
+    --main)           FORWARD_ARGS+=("$1"); shift ;;
     --source)         need_value "$1" "$#" "${2:-}"; OPT_SOURCE="$2"; FORWARD_ARGS+=("$1" "$2"); shift 2 ;;
     --bootstrap-info) BOOT_MODE="info"; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -184,7 +199,7 @@ done
 if [[ $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1; then
     say "re-running as root via sudo..."
-    exec sudo "$0" "$@"
+    exec sudo "$0" "${ORIGINAL_ARGS[@]}"
   fi
   die "this script must run as root (try: sudo bash upgrade.sh)"
 fi
@@ -221,7 +236,12 @@ fi
 WORK="$(mktemp -d /tmp/uaeg-bootstrap.XXXXXX)"
 chmod 700 "$WORK"
 cleanup() { rm -rf "$WORK"; }
-trap cleanup EXIT INT TERM
+# S22 (audit 2026-12-12): a signal handler that does not exit would resume
+# the script with the workspace already deleted (later downloads fail
+# confusingly). INT/TERM must exit so the EXIT trap actually runs.
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # ----------------------------------------------------------------------
 # Trust: write the trusted public key(s) and verify a manifest signature

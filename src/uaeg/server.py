@@ -171,7 +171,22 @@ def _ensure_self_signed(config: Config) -> None:
         "not trust it; use a domain + certbot or manual certificates for "
         "production agent connections", host,
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = None
+    try:
+        # C6 (audit 2026-12-12): bound the generation (a wedged openssl must
+        # not block startup indefinitely) and fail with an actionable message
+        # when the binary is missing (minimal Alpine/containers images).
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError(
+            "openssl self-signed certificate generation timed out after 60 s"
+        ) from exc
+    except OSError as exc:
+        raise ConfigError(
+            "openssl is not available on this host "
+            f"({exc.strerror or exc}). Install the openssl package "
+            "and restart the service."
+        ) from exc
     if proc.returncode != 0:
         raise ConfigError(f"openssl self-signed certificate generation failed: {proc.stderr.strip()}")
 

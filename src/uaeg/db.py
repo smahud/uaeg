@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -110,26 +111,43 @@ class Store:
 
     def __init__(self, path: Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # C1 (audit 2026-12-12): the data directory holds the keys database,
+        # its WAL/SHM sidecars, job output and the TLS material - it must
+        # never be world-readable on a multi-user host. mkdir(mode=) only
+        # applies to newly created leaves; an existing directory is left as-is
+        # (operators may have deliberately widened it).
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(str(self.path), timeout=10, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA busy_timeout=10000")
-        self._db.execute("PRAGMA foreign_keys=ON")
-        self._db.executescript(SCHEMA)
-        self._check_schema_version()
-        self._set_meta("schema_version", str(SCHEMA_VERSION))
+        # C1: connect under a restrictive umask so the -wal/-shm sidecars
+        # SQLite creates (re)lazily inherit 0600 instead of the process
+        # default (typically 0644 under a 0022 umask). The swap is
+        # process-global but Store construction happens on single-threaded
+        # startup paths (serve) or in short-lived CLI processes.
+        _old_umask = os.umask(0o077)
         try:
-            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.DatabaseError:
-            pass
-        try:
-            import os
+            self._db = sqlite3.connect(str(self.path), timeout=10, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA busy_timeout=10000")
+            self._db.execute("PRAGMA foreign_keys=ON")
+            self._db.executescript(SCHEMA)
+            self._check_schema_version()
+            self._set_meta("schema_version", str(SCHEMA_VERSION))
+            try:
+                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.DatabaseError:
+                pass
+        finally:
+            os.umask(_old_umask)
+        self._chmod_private()
 
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+    def _chmod_private(self) -> None:
+        """0600 on the database and its WAL/SHM sidecars (C1, best-effort)."""
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.path.parent / (self.path.name + suffix), 0o600)
+            except OSError:
+                pass
 
     def _check_schema_version(self) -> None:
         """Refuse to silently misuse a database from another UAEG version."""
@@ -480,6 +498,9 @@ class Store:
             self._db.close()
         except sqlite3.DatabaseError:
             pass
+        # C1: a clean WAL checkpoint on close can truncate/recreate the
+        # sidecars - re-apply 0600 after the connection is gone.
+        self._chmod_private()
 
     # ------------------------------------------------------------------
     # summary helpers

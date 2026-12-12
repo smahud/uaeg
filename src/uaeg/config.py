@@ -222,6 +222,16 @@ class Config:
             raise ConfigError("exec.max_sessions must be at least 1")
         if self.exec.pty_buffer_bytes < 4096:
             raise ConfigError("exec.pty_buffer_bytes must be at least 4096")
+        # C8 (audit 2026-12-12): a missing exec.shell is the first breakage
+        # on distributions without bash (Alpine ships BusyBox ash; /bin/bash
+        # only exists after `apk add bash`). Warn loudly at validation time
+        # instead of failing at the first shell_exec with a raw error.
+        if self.exec.shell and not Path(self.exec.shell).is_file():
+            warnings.append(
+                f"exec.shell '{self.exec.shell}' does not exist on this host - "
+                "shell_exec/shell_open will fail until it is installed "
+                "(on Alpine: apk add bash, or set exec.shell to /bin/sh)"
+            )
         if self.exec.restricted_paths:
             warnings.append(
                 "Advisory restricted paths are configured. These are usage rules "

@@ -52,7 +52,9 @@ class Runtime:
         try:
             return getpass.getuser()
         except Exception:  # noqa: BLE001
-            return str(os.getuid())
+            # C20 (audit 2026-12-12): the fallback itself must not raise on
+            # non-POSIX hosts (os.getuid does not exist on Windows).
+            return str(os.getuid()) if hasattr(os, "getuid") else "unknown"
 
     def usage_rules(self) -> list[str]:
         """Advisory usage rules communicated to agents (PRD FR-014).

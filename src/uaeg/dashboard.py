@@ -165,6 +165,28 @@ class _DashAuthMiddleware:
             # manager treats a runtime file DELETION as broken (fail closed,
             # v0.3.4) - so this branch can never disable auth on a dashboard
             # that was password-protected.
+            #
+            # E1 (audit 2026-12-12): even without a session store, unsafe
+            # methods must reject a DISALLOWED Origin. A browser-initiated
+            # cross-site POST/fetch always carries an Origin header, so this
+            # blocks cross-site form/fetch attacks (revoke/rotate keys,
+            # terminate sessions) and DNS rebinding against the private
+            # bind, while non-browser clients without an Origin header
+            # (curl, the CLI, tests) keep working exactly as before.
+            method = scope.get("method", "GET").upper()
+            legacy_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers", [])
+            }
+            if (
+                method in UNSAFE_METHODS
+                and legacy_headers.get("origin")
+                and not _origin_allowed(
+                    legacy_headers.get("origin"), legacy_headers.get("host")
+                )
+            ):
+                await _send_json(send, 403, {"error": "request origin not allowed"})
+                return
             await self.app(scope, receive, send)
             return
 
