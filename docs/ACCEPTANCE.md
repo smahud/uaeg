@@ -87,7 +87,7 @@ uaeg doctor                       # no ERROR lines (the root warning is expected
 
 ```bash
 uaeg config set mcp.port 3950
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd; OpenRC: sudo rc-service uaeg restart
 uaeg status
 ss -ltnp | grep 3950
 ```
@@ -366,7 +366,7 @@ either working key.
 ```bash
 uaeg config set dashboard.bind 192.168.1.20        # your VPS LAN IP
 uaeg config set network.allowed_dashboard_cidrs '["192.168.1.0/24"]'   # optional
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd; OpenRC: sudo rc-service uaeg restart
 ```
 
 **Commands:** from the operator workstation on that LAN, open `http://192.168.1.20:3903`.
@@ -412,7 +412,7 @@ mistyped CIDR can no longer silently disable the allowlist.
 
 ```bash
 uaeg config set exec.default_timeout_s 333
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd; OpenRC: sudo rc-service uaeg restart
 uaeg config get exec.default_timeout_s       # -> 333
 uaeg keys list                               # all keys still present
 uaeg jobs list                               # job history preserved

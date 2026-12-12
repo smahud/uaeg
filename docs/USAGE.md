@@ -215,26 +215,108 @@ uaeg status
 ```
 
 ```text
-UAEG v0.3.0
+UAEG v1.1.0
   service      : active
-  MCP port     : 3902 (listening)
+  MCP          : 0.0.0.0:3902 (listening)
   dashboard    : 127.0.0.1:3903 (listening)
-  health       : ok (v0.3.0, uptime 512s)
+  dash auth    : password login
+  health       : ok (v1.1.0, uptime 512s)
   keys         : 1 active, 1 revoked
   jobs/sessions: 1 running jobs, 1 open sessions
-  MCP URL      : https://localhost:3902/mcp
+  MCP URL      : https://gw.example.com:3902/mcp
 ```
 
-(Output is illustrative.)
+(Output is illustrative.) The health probe always uses the correct scheme
+and host for your configuration (including the loopback-only development
+HTTP mode and IPv6 literals).
 
 ### `uaeg doctor`
 
 Full diagnostics: config validity, data directory, database (including an integrity check),
-systemd service state, MCP and dashboard listeners, health endpoint, TLS certificate
+service state (init-system aware — systemd on Debian/RHEL, OpenRC on Alpine), MCP and dashboard listeners, health endpoint, TLS certificate
 (subject, SAN, expiry — with a warning when it expires within 30 days), execution user
 (root is a **passing** check on a standard install — the service runs as root by design; a
-non-root service fails with an explanation), and the configured exec shell. See the
-walkthrough in [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
+non-root service fails with an explanation), dashboard authentication, exec shell and disk
+space. See the walkthrough in [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
+
+`uaeg doctor --json` emits machine-readable diagnostics — the documented, versioned
+schema `uaeg.doctor/v1`:
+
+```bash
+uaeg doctor --json | jq .summary
+```
+
+```json
+{
+  "schema": "uaeg.doctor",
+  "schema_version": 1,
+  "version": "1.1.0",
+  "generated_utc": "2026-12-13T10:22:31Z",
+  "host": "gw1",
+  "checks": [
+    {"name": "config", "status": "PASS", "detail": "/etc/uaeg/config.json"},
+    {"name": "database", "status": "PASS", "detail": "2 active keys, 1503 log entries"}
+  ],
+  "notes": ["TLS mode is self-signed: hosted MCP clients will likely reject this certificate..."],
+  "summary": {"pass": 11, "fail": 0, "warnings": 1},
+  "exit_code": 0
+}
+```
+
+In JSON mode stdout carries **only** the JSON document (progress goes to stderr), and
+**no secret material ever appears** — no key secrets, no verifiers, no password data.
+Diagnostics are non-mutating: doctor never upgrades, repairs or rolls back; it reports.
+
+### Lifecycle operations: `uaeg update` / `uaeg repair` / `uaeg rollback` / `uaeg service`
+
+The operations commands DELEGATE to the trusted installation/update chain — the system
+bootstrap at `/usr/local/sbin/uaeg-upgrade` (installed by install.sh, refreshed by the
+verified updater), which resolves the release, verifies the Ed25519-signed manifest,
+verifies and runs the versioned updater (snapshot → staged release → zero-data-loss
+verification → automatic rollback). There is **no second updater implementation**: the
+Python CLI only forwards to the verified chain and never downloads and executes anything
+itself.
+
+```bash
+uaeg update --check                     # read-only: installed vs latest
+sudo uaeg update --dry-run             # preview the upgrade plan
+sudo uaeg update                       # verified safe upgrade (interactive)
+sudo uaeg update --version 1.2.0 --yes # pinned target, non-interactive
+
+uaeg repair --dry-run                  # preview the verified re-install plan
+sudo uaeg repair                       # re-install the CURRENT version, preserving
+                                       # keys/database/password/TLS/config
+
+uaeg rollback                          # LIST recovery points (read-only)
+sudo uaeg rollback --backup upgrade-20261212-1015   # restore one (confirmed)
+
+sudo uaeg service restart              # init-system aware service management
+uaeg service status
+sudo uaeg service enable               # start at boot
+```
+
+Exit codes of the delegated operations are propagated unchanged from the trusted chain
+(0 ok, 1 error, 2 rolled back, 3 not installed, 5 downgrade refused); CLI-level failures
+use the documented table below.
+
+### Exit codes
+
+| Code | Meaning (operations commands; legacy commands keep 0/1/2) |
+|---|---|
+| 0 | success |
+| 2 | invalid arguments / usage error |
+| 3 | configuration error (missing, unreadable, invalid) |
+| 4 | required component missing (e.g. the upgrade bootstrap) |
+| 5 | insufficient privileges |
+| 6 | network / release-channel failure |
+| 7 | signature or artifact hash verification failure |
+| 8 | service operation failure |
+| 9 | database failure or corruption |
+| 10 | backup / rollback / restore failure |
+
+Run `uaeg --help` for the quick command reference and `uaeg <command> --help` for the
+full contract of each command (purpose, arguments, defaults, side effects, permissions,
+exit codes, examples).
 
 ### `uaeg config show` / `get` / `set`
 
@@ -242,7 +324,8 @@ walkthrough in [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
 uaeg config show
 uaeg config get exec.default_timeout_s        # -> 120
 uaeg config set exec.default_timeout_s 300
-sudo systemctl restart uaeg                   # changes take effect on restart
+sudo systemctl restart uaeg                   # systemd hosts (Debian/RHEL)
+sudo rc-service uaeg restart                  # OpenRC hosts (Alpine)
 ```
 
 See [CONFIGURATION.md](./CONFIGURATION.md) for the full schema.

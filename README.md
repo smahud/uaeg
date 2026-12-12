@@ -208,7 +208,7 @@ Parameter-level reference with worked examples: [docs/USAGE.md](docs/USAGE.md).
 
 | Command | Purpose |
 |---------|---------|
-| `uaeg serve` | Run the server in the foreground (used by systemd) |
+| `uaeg serve` | Run the server in the foreground (used by the service manager) |
 | `uaeg init` | Write a default config file (advanced/manual setups) |
 | `uaeg pass` | Set or change the dashboard login password (interactive, hidden input, stored as a scrypt hash) |
 | `uaeg generate` | Create an agent key; the secret is printed exactly once |
@@ -219,8 +219,18 @@ Parameter-level reference with worked examples: [docs/USAGE.md](docs/USAGE.md).
 | `uaeg sessions list` / `kill` | Inspect recorded sessions and terminate live ones (SIGHUP/SIGKILL) |
 | `uaeg status` | Service state, health check, port listeners, counts |
 | `uaeg doctor` | Full diagnostics: config, data, DB (incl. integrity check), service, ports, TLS (incl. SAN), exec user |
+| `uaeg doctor --json` | Machine-readable diagnostics (`uaeg.doctor/v1` schema) for automation |
+| `uaeg update [--check\|--dry-run] [--version V] [--yes]` | Verified safe upgrade through the trusted release chain (signed manifest, verified updater, auto-rollback) |
+| `uaeg repair [--dry-run]` | Verified re-installation of the current version, preserving data and configuration |
+| `uaeg rollback [--backup ID]` | List recovery points; restore one with explicit confirmation |
+| `uaeg service start\|stop\|restart\|status\|enable\|disable` | Init-system aware service management (systemd and OpenRC) |
+| `uaeg db backup` / `check` | Consistent database snapshots and integrity checks |
 | `uaeg config show` / `get` / `set` | Read and change configuration |
 | `uaeg version` | Print the version |
+
+Every command documents its full contract (purpose, arguments, defaults, side effects,
+permissions, exit codes, examples) through `uaeg <command> --help`; the shared exit-code
+table is documented in `uaeg --help` and [docs/USAGE.md](docs/USAGE.md).
 
 ## Platform compatibility
 
@@ -243,7 +253,8 @@ keep running on the platform. The agent must explicitly call UAEG tools for VPS 
 | [docs/INSTALL.md](docs/INSTALL.md) | Prerequisites per OS family, installer flags and examples, verified one-line install, upgrade, uninstall, firewall notes |
 | [docs/OS_SUPPORT.md](docs/OS_SUPPORT.md) | Supported OS matrix (Debian/RHEL/Alpine), auto-detection, package and service mapping, Windows preparation status |
 | [docs/UPGRADE_CONTRACT.md](docs/UPGRADE_CONTRACT.md) | Binding safe-upgrade contract (clauses U-1..U-16): one command, auto-backup, verify, auto-rollback — enforced by the CI upgrade-contract suite (in Bahasa Indonesia) |
-| [docs/USAGE.md](docs/USAGE.md) | CLI reference, connecting a hosted agent, all 13 MCP tools with worked examples, job lifecycle, PTY cursors, dashboard guide |
+| [docs/USAGE.md](docs/USAGE.md) | CLI reference, lifecycle operations (`update`/`repair`/`rollback`/`service`), exit codes, connecting a hosted agent, all 13 MCP tools with worked examples, job lifecycle, PTY cursors, dashboard guide |
+| [docs/TLS.md](docs/TLS.md) | Complete TLS tutorial: X.509 certificates, private keys, matching pairs, PEM, fullchain vs cert, SAN validation, DNS vs IP certificates, permissions, expiry and renewal, troubleshooting |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Full config schema, TLS modes, env overrides, path layout, persistence |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Process model, request flows, execution subsystems, data model, design decisions |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, key handling, TLS guidance, hardening, recovery prerequisites |

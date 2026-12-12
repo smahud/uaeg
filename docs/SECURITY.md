@@ -202,6 +202,27 @@ bootstrap must re-download `upgrade.sh` ONCE (the documented exceptional
 recovery in [BOOTSTRAP.md](./BOOTSTRAP.md)) before they can upgrade to
 v0.3.4+. Fail-closed either way: an unverifiable manifest is never executed.
 
+## Supply-chain controls (enterprise program 2026-12-13)
+
+The CI pipeline that gates every release enforces:
+
+- **Immutable pinning** — every third-party GitHub Action is pinned to a full
+  commit SHA (tags and branches are mutable); the Alpine/Rocky test containers
+  are pinned by registry digest.
+- **Dependency audit from the source of truth** — pip-audit audits the pinned
+  runtime dependencies derived from `pyproject.toml` itself (not a duplicated
+  list).
+- **Secret scanning** — gitleaks scans the full reachable git history on every
+  push (a leaked agent key or release signing key is directly exploitable).
+- **SBOM** — every release ships a CycloneDX 1.5 software bill of materials
+  (`uaeg-sbom.cdx.json` + `.sha256`) generated from the tagged tree's
+  `pyproject.toml`.
+- **Strict release gate** — a release is only published from a commit whose
+  AUTHORITATIVE latest `CI` run on that exact SHA completed successfully with
+  every required job present and green (older failed runs superseded by a
+  newer successful re-run do not block; an older successful run never
+  authorizes over a newer failed one).
+
 ## v0.3.4 hardening notes
 
 - **Dashboard authentication fails closed on runtime deletion.** Deleting

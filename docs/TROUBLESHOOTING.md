@@ -62,7 +62,7 @@ A startup exit with code 2 and a clean, traceback-free error points at the datab
 (see [Section 12](#12-database-corrupt-or-unreadable)).
 
 **Fix:** correct the setting (`uaeg config set ...` or edit the file), then
-`sudo systemctl restart uaeg`. Verify with `uaeg doctor`.
+`sudo systemctl restart uaeg` (systemd) or `sudo rc-service uaeg restart` (OpenRC/Alpine). Verify with `uaeg doctor` — or restart through the init-aware command: `sudo uaeg service restart`.
 
 ### 2. `/healthz` unreachable
 
@@ -228,7 +228,7 @@ ss -ltnp | grep -E '3902|3903'
 
 ```bash
 uaeg config set mcp.port 3952
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd; OpenRC: sudo rc-service uaeg restart
 sudo ufw allow 3952/tcp     # and update the agent URL
 ```
 

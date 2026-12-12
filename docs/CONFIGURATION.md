@@ -161,7 +161,8 @@ Use both when the dashboard must be reachable from a LAN segment:
 ```bash
 uaeg config set dashboard.bind 192.168.1.20
 uaeg config set network.allowed_dashboard_cidrs '["192.168.1.0/24"]'
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd (Debian/RHEL)
+sudo rc-service uaeg restart      # OpenRC (Alpine)
 ```
 
 ### Exposing the dashboard to the internet (HTTPS + password)
@@ -184,7 +185,8 @@ sudo uaeg pass
 sudo uaeg config set dashboard.allow_public true
 sudo uaeg config set dashboard.tls true
 sudo uaeg config set dashboard.bind 0.0.0.0
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd
+sudo rc-service uaeg restart      # OpenRC (Alpine)
 ```
 
 Open the port in your firewall (`ufw allow 3903/tcp`) and keep TLS certificates trusted
@@ -196,7 +198,8 @@ Both ports are configurable (FR-003). To move the MCP port from 3902 to 3950:
 
 ```bash
 uaeg config set mcp.port 3950
-sudo systemctl restart uaeg        # validation runs at startup
+sudo systemctl restart uaeg        # systemd; validation runs at startup
+sudo rc-service uaeg restart         # OpenRC (Alpine)
 uaeg status                        # confirm the listener moved
 sudo ufw allow 3950/tcp            # update the firewall
 sudo ufw delete allow 3902/tcp     # remove the old rule if no longer needed
@@ -226,7 +229,8 @@ uaeg config get tls.mode                          # -> self-signed
 uaeg config set exec.default_timeout_s 300        # integers are parsed
 uaeg config set dashboard.bind 192.168.1.20       # strings as-is
 uaeg config set network.allowed_dashboard_cidrs '["10.0.0.0/8"]'
-sudo systemctl restart uaeg
+sudo systemctl restart uaeg     # systemd
+sudo rc-service uaeg restart      # OpenRC (Alpine)
 ```
 
 `get`/`set` take dotted key paths. Edit the file directly only if you also keep it valid
