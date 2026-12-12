@@ -1,12 +1,20 @@
 # Installation
 
-How to install, verify, upgrade, and remove UAEG on a Debian VPS, using either the git
-checkout installer or the integrity-verified one-line installer.
+How to install, verify, upgrade, and remove UAEG using either the git checkout
+installer or the integrity-verified one-line installer. The single `install.sh`
+auto-detects the operating system (Debian / RHEL / Alpine families) and adapts
+every system-level step — see [OS_SUPPORT.md](./OS_SUPPORT.md) for the full matrix.
 
 ## Prerequisites
 
-- Debian 13 recommended (Debian 12 supported), with Python 3.11+ installed or installable
-  (Debian 13 ships Python 3.13).
+- **A supported OS family** (auto-detected by the installer):
+  - Debian family: Debian 12/13, Ubuntu 22.04+, Mint and derivatives (apt, systemd)
+  - RHEL family: RHEL 8/9/10, Rocky, AlmaLinux, CentOS Stream, Fedora,
+    Amazon Linux (dnf, systemd)
+  - Alpine 3.19+ (apk, OpenRC — bash is installed automatically)
+- Python 3.11+ installed or installable. The installer auto-selects the
+  interpreter (including RHEL AppStreams `python3.11`/`python3.12`/`python3.13`
+  when the system `python3` is older).
 - Root access. The installer runs as root and the service runs as root by design
   (see [SECURITY.md](./SECURITY.md)).
 - A VPS dedicated to this purpose. Authenticated agents get full root (FR-010).
@@ -14,7 +22,11 @@ checkout installer or the integrity-verified one-line installer.
   Encrypt), or a public IP with an operator-provided certificate.
 - Inbound TCP open on the MCP port you choose (default 3902). Port 80 must be free and
   reachable during certificate issuance if you use `--domain` (certbot standalone).
-- Network egress for `apt` and `pip`.
+- Network egress for the distro package manager and `pip`.
+
+Windows (10/11) is in preparation — the installer refuses under Git Bash/MSYS
+with a pointer to [WINDOWS_SUPPORT.md](./WINDOWS_SUPPORT.md); use WSL2 in the
+meantime.
 
 ## Option A — git installation (FR-001)
 
@@ -24,8 +36,8 @@ cd uaeg
 sudo ./install.sh --domain gw.example.com
 ```
 
-On a supported OS (Debian 12/13) the installer runs unattended when you pass flags — the
-only prompt is the confirmation on an unsupported OS, which `--yes` auto-accepts.
+On a supported OS family the installer runs unattended when you pass flags — the
+only prompt is the confirmation on an unrecognized OS, which `--yes` auto-accepts.
 
 ### Installer flags
 
@@ -41,8 +53,8 @@ only prompt is the confirmation on an unsupported OS, which `--yes` auto-accepts
 | `--data-dir DIR` | `/var/lib/uaeg` | Data directory (database, job files, generated TLS material) |
 | `--config-dir DIR` | `/etc/uaeg` | Configuration directory |
 | `--install-dir DIR` | `/opt/uaeg` | Install directory (plain copy of the source plus virtualenv) |
-| `--no-service` | — | Skip systemd unit installation (containers, testing) |
-| `--open-firewall` | — | Open the MCP port with `ufw` when `ufw` is active (otherwise the exact command is only printed) |
+| `--no-service` | — | Skip service registration (containers, testing). On systemd hosts a systemd unit is installed; on OpenRC hosts (Alpine) an `/etc/init.d/uaeg` script is registered; hosts with neither get a clear warning and behave like `--no-service` |
+| `--open-firewall` | — | Open the MCP port in the detected firewall: `ufw` (Debian family) or `firewalld` (RHEL family). When no supported firewall is detected the exact port is printed for manual opening |
 | `--version X.Y.Z` | the release this script belongs to | Pin the target release: on a fresh standalone install, fetch and install this release tag; on an existing installation (bare invocation) upgrade to it through the verified release channel. Bare `--version` (no value) prints the installer version. The `UAEG_VERSION` environment variable also works for fresh standalone installs |
 | `--yes` | — | Non-interactive; auto-accept the unsupported-OS confirmation and upgrade prompts |
 
@@ -260,7 +272,7 @@ sudo ./uninstall.sh            # stops/disables the service, removes the unit an
 `uninstall.sh` keeps `/etc/uaeg` (configuration) and `/var/lib/uaeg` (database, keys
 verifiers, job output) so a reinstall restores your previous state — keys and data are
 untouched, and the installer preserves the existing configuration (see
-[Upgrading](#upgrading)). To remove everything:
+[Upgrading](#upgrading-and-lifecycle-v040--one-file-for-everything)). To remove everything:
 
 ```bash
 sudo ./uninstall.sh --purge    # also deletes /etc/uaeg and /var/lib/uaeg

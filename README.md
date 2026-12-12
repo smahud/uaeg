@@ -8,7 +8,10 @@ native capabilities of the server, up to and including root.
 
 [![CI](https://github.com/smahud/uaeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/smahud/uaeg/actions/workflows/ci.yml)
 
-**Current release: v1.0.0** (tag `v1.0.0`). The repository carries its own audit trail
+**Current release: v1.0.0** (tag `v1.0.0`); **main is preparing v1.1.0** — multi-OS
+support (Debian/RHEL/Alpine families), init-system abstraction (systemd +
+OpenRC), and the 2026-12-12 audit fixes ([docs/OS_SUPPORT.md](docs/OS_SUPPORT.md),
+[audit report](report/OS_SUPPORT_AUDIT_2026-12-12.md)). The repository carries its own audit trail
 — release decisions, security findings, and test evidence — under [report/](report/).
 
 > **SECURITY WARNING — READ THIS BEFORE INSTALLING**
@@ -159,11 +162,20 @@ the advisory usage rules. Full walkthrough: [docs/USAGE.md](docs/USAGE.md).
 
 ## Requirements
 
-- Debian 13 recommended (Debian 12 supported). Python 3.11 or newer; Debian 13 ships 3.13.
+- **Supported OS families** (auto-detected by the installer, [docs/OS_SUPPORT.md](docs/OS_SUPPORT.md)):
+  - **Debian family**: Debian 12/13, Ubuntu 22.04+, Mint — apt-get, systemd
+  - **RHEL family**: RHEL 8/9/10, Rocky, AlmaLinux, CentOS Stream, Fedora, Amazon Linux — dnf, systemd
+  - **Alpine**: 3.19+ — apk, OpenRC (bash is installed automatically)
+- Python 3.11 or newer (the installer auto-selects the interpreter, including RHEL
+  AppStreams `python3.11`/`python3.12`/`python3.13` when the system default is older).
 - Root access to a VPS dedicated to this purpose.
 - A public domain pointed at the VPS (recommended — enables Let's Encrypt via certbot), or a
   public IP with an operator-provided trusted certificate.
 - Inbound TCP on your chosen MCP port (default 3902) reachable through any firewall.
+
+Windows (10/11) support is **in preparation** — see
+[docs/WINDOWS_SUPPORT.md](docs/WINDOWS_SUPPORT.md) for the design and the WSL2 interim
+path (UAEG refuses to run under Git Bash/MSYS with a clear message).
 
 ## MCP tools
 
@@ -221,8 +233,9 @@ keep running on the platform. The agent must explicitly call UAEG tools for VPS 
 
 | Document | Contents |
 |----------|----------|
-| [docs/INSTALL.md](docs/INSTALL.md) | Prerequisites, installer flags and examples, verified one-line install, upgrade, uninstall, firewall notes |
-| [docs/UPGRADE_CONTRACT.md](docs/UPGRADE_CONTRACT.md) | Binding safe-upgrade contract (clauses U-1..U-12): one command, auto-backup, verify, auto-rollback — enforced by the CI upgrade-contract suite (in Bahasa Indonesia) |
+| [docs/INSTALL.md](docs/INSTALL.md) | Prerequisites per OS family, installer flags and examples, verified one-line install, upgrade, uninstall, firewall notes |
+| [docs/OS_SUPPORT.md](docs/OS_SUPPORT.md) | Supported OS matrix (Debian/RHEL/Alpine), auto-detection, package and service mapping, Windows preparation status |
+| [docs/UPGRADE_CONTRACT.md](docs/UPGRADE_CONTRACT.md) | Binding safe-upgrade contract (clauses U-1..U-16): one command, auto-backup, verify, auto-rollback — enforced by the CI upgrade-contract suite (in Bahasa Indonesia) |
 | [docs/USAGE.md](docs/USAGE.md) | CLI reference, connecting a hosted agent, all 13 MCP tools with worked examples, job lifecycle, PTY cursors, dashboard guide |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Full config schema, TLS modes, env overrides, path layout, persistence |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Process model, request flows, execution subsystems, data model, design decisions |

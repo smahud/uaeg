@@ -176,7 +176,9 @@ ss -ltnp | grep 3903                 # confirm the listener and its address
   (`uaeg config set network.allowed_dashboard_cidrs '["192.168.1.0/24"]'`) and restart.
 - **Port 3903 not reachable on the LAN:** check routing and any host firewall between you
   and the VPS on the private interface. Never "fix" this by opening 3903 to the public
-  internet — the dashboard has no login (FR-015).
+  internet — until `sudo uaeg pass` has been run the dashboard has no login and
+  must stay private (FR-015); with a password, use `--dashboard-bind public` (HTTPS
+  is enforced automatically).
 
 ### 9a. Upgrade refuses: "signature invalid" / "key rotation"
 
@@ -342,7 +344,7 @@ When UAEG is stopped, the network path is broken, or the OS is damaged, normal a
 3. **If only UAEG is down:** `sudo systemctl start uaeg`, then `uaeg doctor`. If the unit or
    files were deleted, reinstall from the repo — state in `/etc/uaeg` and `/var/lib/uaeg`
    survives a reinstall (the 0.2.0 installer preserves the existing configuration; see
-   [INSTALL.md](./INSTALL.md#upgrading)).
+   [INSTALL.md](./INSTALL.md#upgrading-and-lifecycle-v040--one-file-for-everything)).
 4. **If the firewall locks you out:** reset rules from the provider console, or use the
    provider's firewall (outside the OS) to re-admit your management traffic.
 5. **If the OS is damaged:** restore the snapshot. This is why destructive experiments

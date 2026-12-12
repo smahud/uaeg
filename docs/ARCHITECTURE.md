@@ -20,9 +20,10 @@ privileges (FR-010, FR-013). That single asyncio process runs two listeners:
   official MCP SDK (`mcp==1.27.0`) using the Streamable HTTP transport with JSON responses
   and stateful sessions. TLS is mandatory (certbot / manual / self-signed). Every request
   passes bearer authentication.
-- **Dashboard listener** — private HTTP (default `127.0.0.1:3903`), a plain Starlette app
-  with no login. Reachability is controlled by bind address plus an optional CIDR allowlist;
-  a wildcard bind is refused unless explicitly opted in (FR-015, FR-018).
+- **Dashboard listener** — private HTTP(S) (default `127.0.0.1:3903`). Since v0.3.0 it
+  has native password login (scrypt hash + server-side sessions + CSRF, `uaeg pass`);
+  reachability is additionally controlled by bind address plus an optional CIDR allowlist.
+  A wildcard bind is refused unless a password exists AND HTTPS is enabled (FR-015, FR-018).
 
 Both listeners share one runtime: the configuration, the SQLite store, the job manager, the
 PTY session manager, and the audit log. Sharing the runtime is what makes the dashboard a
@@ -69,7 +70,7 @@ JSON response -> agent
 Operator browser (LAN or loopback)
     |  HTTP http://BIND:3903/...
     v
-Dashboard listener (bind-restricted; optional CIDR allowlist; no login)
+Dashboard listener (bind-restricted; password login; optional CIDR allowlist)
     |
     v
 Starlette routes -> shared runtime
@@ -167,8 +168,8 @@ readable even while the service is stopped.
 - **TLS mandatory on the public listener.** The only bypass is the explicit
   `UAEG_DEV_INSECURE_HTTP=1` development flag, which serves plain HTTP on the MCP listener
   with a loud warning (never in production).
-- **Network placement instead of login for the dashboard.** No application login exists, so
-  the design refuses wildcard binds by default and supports a CIDR allowlist; the dashboard
+- **Defense in depth for the dashboard.** In addition to the v0.3.0+ password login, the
+  design refuses wildcard binds by default and supports a CIDR allowlist; the dashboard
   and MCP listeners never share a public unauthenticated route (FR-018).
 - **Bounded memory.** Sync capture caps, the PTY ring buffer, and `max_sessions` exist so a
   runaway command cannot exhaust the service.
