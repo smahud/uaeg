@@ -33,7 +33,9 @@ jobs:
           uaeg --help
 
       - name: Run unit tests
-        run: python -m pytest tests/test_unit_core.py tests/test_unit_executor.py tests/test_unit_containment.py tests/test_unit_security_redaction.py tests/test_unit_server_hardening.py tests/test_dashboard_auth.py tests/test_unit_regression_v033.py tests/test_unit_regression_v034.py tests/test_unit_regression_v041.py tests/test_unit_regression_configset_pass.py tests/test_installer_cli_contract.py -v
+        # glob: every unit suite INCLUDING future regression files
+        # (v042 was silently never run before - audit 2026-12-12, T1/S19)
+        run: python -m pytest tests/test_unit_*.py tests/test_installer_cli_contract.py -v
 
       - name: Run end-to-end smoke tests (real TLS + MCP protocol)
         run: python -m pytest tests/test_e2e_smoke.py -v
@@ -43,6 +45,25 @@ jobs:
 
       - name: Run end-to-end installer repair test (canonical recovery command, manual TLS + public dashboard)
         run: python -m pytest tests/test_e2e_installer_repair.py -v
+
+  os-support:
+    name: OS support tests (detection + package mapping)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: OS detection + portable comparator tests (host)
+        run: bash tests/test_os_support.sh
+
+      - name: Alpine container verification (busybox coreutils, OpenRC)
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" alpine:3.20 \
+            sh -c "apk add --no-cache bash >/dev/null 2>&1 && bash /repo/tests/test_os_support.sh /repo"
+
+      - name: RHEL-family container verification (dnf, python3.11 selection)
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" rockylinux:9 \
+            sh -c "dnf install -y bash findutils >/dev/null 2>&1 && bash /repo/tests/test_os_support.sh /repo"
 
   upgrade-contract:
     name: Safe-upgrade contract tests (bootstrap + updater)
@@ -80,8 +101,12 @@ jobs:
           BASE: ${{ runner.temp }}/uaeg-install
         run: |
           mkdir -p "$BASE/bin" "$BASE/sbin"
+          # v1.1.0: package access is routed through pkg_refresh/pkg_install
+          # wrappers (multi-OS) - neutralize those instead of apt-get lines.
           sed -e 's|^if \[\[ \$EUID -ne 0 \]\]; then|if false; then|' \
               -e 's|^  die "this installer must run as root.*|  :|' \
+              -e '/^pkg_refresh()/,/^}/c\pkg_refresh() { :; }' \
+              -e '/^pkg_install()/,/^}/c\pkg_install() { :; }' \
               -e 's|^apt-get update -qq$|:|' \
               -e 's|^apt-get install -y -qq python3 python3-venv openssl curl >/dev/null$|:|' \
               -e 's|^ln -sf "\$VENV_DIR/bin/uaeg" /usr/local/bin/uaeg$|ln -sf "$VENV_DIR/bin/uaeg" "$BASE/bin/uaeg"|' \

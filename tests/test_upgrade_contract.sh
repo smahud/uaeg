@@ -117,7 +117,14 @@ run() {  # run <logfile> cmd... -> RUN_RC
 
 # ---- test-only patches (identical spirit to ci.yml) ----------------------
 patch_installsh() {  # $1 src -> stdout
+  # v1.1.0: install.sh routes ALL package-manager access through the
+  # pkg_refresh/pkg_install wrappers (multi-OS support) - neutralize those
+  # function bodies. The literal apt-get line rules below are kept for
+  # HISTORICAL trees (pre-v1.1.0 tags like v0.3.5 exercised by T-52):
+  # they match nothing on the new format and everything on the old one.
   sed -e 's|^if \[\[ \$EUID -ne 0 \]\]; then|if false; then|' \
+      -e '/^pkg_refresh()/,/^}/c\pkg_refresh() { :; }' \
+      -e '/^pkg_install()/,/^}/c\pkg_install() { :; }' \
       -e 's|^apt-get update -qq$|:|' \
       -e 's|^apt-get install -y -qq python3 python3-venv openssl curl >/dev/null$|:|' \
       -e 's|^ln -sf "\$VENV_DIR/bin/uaeg" /usr/local/bin/uaeg$|ln -sf "$VENV_DIR/bin/uaeg" __TESTBIN__/uaeg|' \
@@ -370,7 +377,11 @@ assert_file "$LATEST/before-state.json" "T-05 before-state.json ada (bukti audit
 assert_file "$LATEST/after-state.json" "T-05 after-state.json ada (bukti audit)"
 assert_file "$LATEST/install.log" "T-05 install.log ada"
 assert_file "$LATEST/data/uaeg.db" "T-05 backup DB konsisten ada"
-assert_no "$LATEST/app" "T-05 backup app/ dihapus setelah sukses terverifikasi"
+# S7 (audit 2026-12-12, v1.1.0): the newest backup now RETAINS its app copy -
+# a manual --rollback restores a matched app+data+config pair (the previous
+# data-only retention restored OLD data under the NEW app).
+assert_file "$LATEST/app" "T-05 backup app/ dipertahankan di backup TERBARU (pasangan rollback penuh)"
+assert_eq "$(latest_record app_backup_retained)" "True" "T-05 RECORD app_backup_retained=true"
 assert_eq "$(latest_record from_version)" "7.7.7" "T-05 RECORD from_version=7.7.7"
 assert_eq "$(latest_record to_version)" "9.9.9" "T-05 RECORD to_version=9.9.9"
 assert_eq "$(latest_record result)" "success" "T-05 RECORD result=success"
@@ -894,11 +905,12 @@ sleep 0.5
 run "$LOG" bash "$OPERATOR_DIR/upgrade.sh" --rollback --yes "${UPGRADE_ARGS[@]}"
 assert_rc 0 "T-31 rollback offline rc=0 (cached updater)"
 assert_in "$LOG" "cached updater" "T-31 menggunakan updater ter-cache"
-# The latest backup belongs to the SUCCESSFUL 14.0.0 upgrade: by contract
-# (U-3/U-7) success backups retain data+config only, so the application
-# stays at 14.0.0 while the DATA returns to the pre-upgrade state. App
-# recovery from a success backup = install.sh from the immutable tag.
-assert_eq "$(installed_version)" "14.0.0" "T-31 app tetap 14.0.0 (backup sukses tidak menyimpan app — kontrak U-7)"
+# The latest backup belongs to the SUCCESSFUL 14.0.0 upgrade. Since v1.1.0
+# (S7, audit 2026-12-12) the newest backup RETAINS its matched app copy, so
+# the offline rollback restores the full pre-upgrade PAIR: the application
+# returns to 12.0.0 (the version the backup was taken from) together with
+# the pre-upgrade data - no app/data version skew.
+assert_eq "$(installed_version)" "12.0.0" "T-31 app kembali ke 12.0.0 (pasangan app+data yang cocok — kontrak U-7 v1.1.0)"
 assert_eq "$(db_keys)" "$KEYS_BEFORE" "T-31 data pra-upgrade dipulihkan (kunci identik)"
 
 # ----------------------------------------------------------------------
