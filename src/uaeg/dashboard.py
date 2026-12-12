@@ -552,9 +552,17 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
 
     async def set_key_permissions(request: Request) -> Response:
         key_id = request.path_params["key_id"]
+        # E1 (audit 2026-12-13): this endpoint used request.json() - the ONE
+        # route that bypassed the central _read_json_capped body limit. A
+        # chunked request could feed it an unbounded body. Use the same
+        # capped reader as every other dashboard endpoint.
         try:
-            body = await request.json()
-        except Exception:  # noqa: BLE001
+            body = await _read_json_capped(request, dashauth.MAX_BODY_BYTES)
+        except _BodyTooLarge:
+            return _err("request body too large", 413)
+        except _ClientDisconnected:
+            return _err("client disconnected", 400)
+        except (ValueError, json.JSONDecodeError):
             return _err("invalid JSON body")
         mode = str(body.get("permission_mode") or "")
         if mode not in PERMISSION_MODES:

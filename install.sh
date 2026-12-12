@@ -444,6 +444,17 @@ if [[ $TLS_SRC_MANUAL -eq 1 ]]; then
   [[ -f "$KEY_FILE" ]] || die "key file not found: $KEY_FILE"
 fi
 
+# P3 (audit 2026-12-13, F-08): paths with whitespace produce silently broken
+# service units (systemd truncates Environment= at the first space; the
+# OpenRC --env arguments split). Reject them loudly at parse time instead.
+for _pathvar in "$INSTALL_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERT_FILE" "$KEY_FILE"; do
+  case "$_pathvar" in
+    *[[:space:]]*)
+      die "path with whitespace is not supported (systemd/OpenRC unit limitation): '$_pathvar'"
+      ;;
+  esac
+done
+
 # ----------------------------------------------------------------------
 # Root + OS + prerequisites
 # ----------------------------------------------------------------------
@@ -609,13 +620,20 @@ ENDOFUNIT
 write_openrc_unit() {   # $1=venv bin  $2=config file  $3=data dir
   # UAEG_OPENRC_INIT_DIR: test harness override (default: the real path)
   local init_dir="${UAEG_OPENRC_INIT_DIR:-/etc/init.d}"
+  # P2 (audit 2026-12-13, F-05): supervise_daemon_args are ONLY honored
+  # with supervisor="supervise-daemon" - without that line the generated
+  # script silently dropped UAEG_CONFIG/UAEG_DATA_DIR (custom --config-dir
+  # / --data-dir installs then ran against the DEFAULT paths on Alpine,
+  # creating a fresh empty database) and the log redirection was ignored.
+  # command_background/pidfile belong to the start-stop-daemon style and
+  # are incompatible with supervise-daemon, which manages its own pidfile.
   cat > "$init_dir/${SERVICE_NAME}" <<ENDOFUNIT
 #!/sbin/openrc-run
 
 description="UAEG - Universal Agent Execution Gateway"
+supervisor="supervise-daemon"
 command="$1/uaeg"
 command_args="serve"
-command_background="yes"
 pidfile="/run/${SERVICE_NAME}.pid"
 output_log="/var/log/${SERVICE_NAME}.log"
 error_log="/var/log/${SERVICE_NAME}.log"
@@ -1264,7 +1282,7 @@ install_base_dependencies() {
   pkg_refresh
   case "$OS_FAMILY" in
     debian)
-      pkg_install python3 python3-venv python3-pip openssl curl ca-certificates git
+      pkg_install python3 python3-venv python3-pip openssl curl ca-certificates git iproute2
       ;;
     rhel)
       pkg_install python3 python3-pip openssl curl ca-certificates git tar iproute2
@@ -1370,11 +1388,27 @@ rollback() {
       fi
     fi
     if [[ -n "$APP_BACKUP" && -d "$APP_BACKUP" ]]; then
-      rm -rf "$INSTALL_DIR"
-      if mv "$APP_BACKUP" "$INSTALL_DIR"; then
-        say "restored previous application files"
+      # P2 (audit 2026-12-13, F-04): the old rollback did rm -rf live;
+      # mv backup. A SIGKILL or ENOSPC during the cp -a could leave a
+      # PARTIAL backup tree that still passed the -d check - destroying the
+      # working installation. Only a backup with the completeness marker
+      # (written after cp -a finished) is trusted, and restoration is
+      # rename-aside: move the broken tree out of the way, move the backup
+      # in, and only then delete the aside.
+      if [[ -f "$APP_BACKUP/.backup-complete" ]]; then
+        local aside="${INSTALL_DIR}.broken-$$"
+        if mv "$INSTALL_DIR" "$aside" 2>/dev/null && mv "$APP_BACKUP" "$INSTALL_DIR"; then
+          rm -rf "$aside"
+          say "restored previous application files"
+        elif [[ -d "$aside" && ! -e "$INSTALL_DIR" ]]; then
+          mv "$aside" "$INSTALL_DIR"
+          warn "could not restore the application backup - recover manually from $APP_BACKUP"
+        else
+          warn "could not restore application backup - recover manually from $APP_BACKUP"
+        fi
       else
-        warn "could not restore application backup - recover manually from $APP_BACKUP"
+        warn "application backup $APP_BACKUP is INCOMPLETE (interrupted copy)"
+        warn "the live application was left in place - inspect $APP_BACKUP before removing it"
       fi
     fi
     if [[ $SERVICE_WAS_ACTIVE -eq 1 && $NO_SERVICE -eq 0 ]]; then
@@ -1387,9 +1421,28 @@ rollback() {
 trap rollback EXIT
 
 if [[ $UPGRADING -eq 1 ]]; then
+  # P2 (F-04): remove upgrade backups abandoned by an earlier interrupted
+  # run (SIGKILL/power loss prevented the cleanup) - older than one day.
+  find "$(dirname "$INSTALL_DIR")" -maxdepth 1 -type d \
+    -name "$(basename "$INSTALL_DIR").upgrade-bak-*" -mtime +1 \
+    -exec rm -rf {} + 2>/dev/null || true
   APP_BACKUP="${INSTALL_DIR}.upgrade-bak-$(date +%Y%m%d-%H%M%S)"
   say "backing up the current application (rollback safety): $APP_BACKUP"
-  cp -a "$INSTALL_DIR" "$APP_BACKUP"
+  # P2 (F-04): disk-space preflight before the cp -a - ENOSPC mid-copy is
+  # the classic upgrade failure and previously left a partial backup that
+  # the rollback could then not distinguish from a complete one.
+  _needed_kb=$(( $(du -sk "$INSTALL_DIR" 2>/dev/null | awk '{print $1}') + 4096 ))
+  _free_kb="$(df -Pk "$(dirname "$INSTALL_DIR")" 2>/dev/null | awk 'NR==2{print $4}')"
+  if [[ -n "$_free_kb" ]] && [[ "$_free_kb" -lt "$_needed_kb" ]]; then
+    die "insufficient disk space for the upgrade backup: need ~$(( _needed_kb / 1024 )) MiB, have $(( _free_kb / 1024 )) MiB - free space and re-run"
+  fi
+  if cp -a "$INSTALL_DIR" "$APP_BACKUP"; then
+    # Completeness marker: the rollback only ever trusts a finished backup.
+    touch "$APP_BACKUP/.backup-complete"
+  else
+    rm -rf "$APP_BACKUP"
+    die "could not back up the current application (disk full?) - upgrade aborted, NOTHING was changed"
+  fi
 fi
 
 # v1.1.0 (audit 2026-12-12, S13): deploy from a staged copy and PRUNE files
@@ -1409,9 +1462,28 @@ chmod -R go-w "$STAGE_DIR"
 mkdir -p "$INSTALL_DIR"
 LIST_DIR="$(mktemp -d /tmp/uaeg-app-lists.XXXXXX)"
 chmod 0700 "$LIST_DIR"
+# P1 (audit 2026-12-13, F-01): the stale-file prune must NEVER delete
+# operator-owned state. A --data-dir/--config-dir located INSIDE
+# $INSTALL_DIR (a supported layout: e.g. --install-dir /opt/uaeg
+# --data-dir /opt/uaeg/data) puts uaeg.db, TLS keys, dashboard-pass.json
+# and the jobs/ tree under the pruned tree - without these excludes,
+# `install.sh --repair` deleted the live database/keys while the updater
+# path only survived by accident (its keys-identical check rolled back).
+PRUNE_EXCLUDES=()
+_prune_exclude() {  # $1 = an absolute path to exclude (relative to INSTALL_DIR)
+  local rel=""
+  rel="$(realpath --relative-to="$INSTALL_DIR" "$1" 2>/dev/null || true)" || return 0
+  case "$rel" in
+    ../*|"../"|".."|".") return 0 ;;   # outside the install dir: nothing to do
+  esac
+  PRUNE_EXCLUDES+=(! -path "./${rel}" ! -path "./${rel}/*")
+}
+_prune_exclude "$DATA_DIR"
+_prune_exclude "$CONFIG_DIR"
 ( cd "$STAGE_DIR"   && find . -type f ! -name .uaeg-installed | LC_ALL=C sort ) > "$LIST_DIR/keep"
 ( cd "$INSTALL_DIR" && find . -type f \
-    ! -path './.venv/*' ! -name '.uaeg-installed' | LC_ALL=C sort ) > "$LIST_DIR/have"
+    ! -path './.venv/*' ! -name '.uaeg-installed' "${PRUNE_EXCLUDES[@]}" \
+    | LC_ALL=C sort ) > "$LIST_DIR/have"
 # stale = present in the installation, absent from the new source
 comm -13 "$LIST_DIR/keep" "$LIST_DIR/have" | while IFS= read -r stale; do
   rm -f "$INSTALL_DIR/$stale"
@@ -1535,8 +1607,20 @@ if [[ $UPGRADING -eq 1 && $PUBLIC_HOST_GIVEN -eq 0 && $TLS_MODE_GIVEN -eq 0 ]]; 
 else
   PUBLIC_HOST="${DOMAIN:-$PUBLIC_IP}"
   if [[ -z "$PUBLIC_HOST" ]]; then
-    # best-effort: primary interface address
+    # A2 (audit 2026-12-13): host detection must not collapse to 'localhost'
+    # just because the host has no default IPv4 route (LAN-only servers,
+    # containers, no-internet setups). Detection order:
+    #   1. src address of the default IPv4 route (public/private IPv4)
+    #   2. first non-loopback IPv4 from `hostname -I` (LAN without route)
+    #   3. src address of the default IPv6 route (IPv6-only hosts)
+    #   4. 'localhost' with a LOUD warning (clients cannot verify the cert)
     PUBLIC_HOST=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+    if [[ -z "$PUBLIC_HOST" ]] && command -v hostname >/dev/null 2>&1; then
+      PUBLIC_HOST=$(hostname -I 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i !~ /^127\./) {print $i; exit}}')
+    fi
+    if [[ -z "$PUBLIC_HOST" ]]; then
+      PUBLIC_HOST=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+    fi
     [[ -n "$PUBLIC_HOST" ]] || PUBLIC_HOST="localhost"
     # Audit 2026-11-09 (silent-downgrade guard): an EXPLICITLY requested TLS
     # source (--cert/--key, --self-signed) must never be silently replaced
@@ -1606,18 +1690,48 @@ elif [[ "$TLS_MODE" == "manual" ]]; then
   say "using operator-provided certificate: $CERT_FILE"
 else
   # self-signed (generated now, reused later by the server)
+  # A1/A3 (audit 2026-12-13): the certificate is provisioned through
+  # uaeg.tlsutil - the SAME single source of truth the runtime uses.
+  # The previous inline openssl call emitted the invalid SAN
+  # "DNS:<host>,IP:<host>" for every host type and fell back to a second
+  # invocation with NO SAN at all (rejected by every modern client).
+  # tlsutil builds one correctly typed SAN (DNS: or IP:), generates
+  # atomically, and REUSES an existing pair only when it still covers
+  # the current host and is not near expiry (loud rotation otherwise).
   CERT_OUT="$DATA_DIR/tls/self-signed.crt"
   KEY_OUT="$DATA_DIR/tls/self-signed.key"
-  if [[ ! -f "$CERT_OUT" || ! -f "$KEY_OUT" ]]; then
-    say "generating self-signed certificate for $PUBLIC_HOST (NOT trusted by hosted clients)"
-    openssl req -x509 -newkey rsa:2048 -sha256 -days 397 -nodes \
-      -subj "/CN=$PUBLIC_HOST" \
-      -addext "subjectAltName=DNS:$PUBLIC_HOST,IP:$PUBLIC_HOST" \
-      -keyout "$KEY_OUT" -out "$CERT_OUT" >/dev/null 2>&1 \
-      || openssl req -x509 -newkey rsa:2048 -sha256 -days 397 -nodes \
-           -subj "/CN=$PUBLIC_HOST" -keyout "$KEY_OUT" -out "$CERT_OUT" >/dev/null
-    chmod 0600 "$KEY_OUT"
+  mkdir -p "$DATA_DIR/tls"
+  if [[ "$PUBLIC_HOST" == "localhost" ]]; then
+    warn "no resolvable public address - the self-signed certificate will use"
+    warn "'localhost' as its SAN. Hosted clients connecting by IP will need"
+    warn "--public-ip or --domain to get a matching certificate."
   fi
+  app_python - "$PUBLIC_HOST" "$CERT_OUT" "$KEY_OUT" <<'PY' \
+    || die "self-signed certificate provisioning failed (see the message above)"
+import sys
+
+from uaeg import tlsutil
+
+host, cert, key = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    result = tlsutil.ensure_self_signed(cert, key, host)
+except tlsutil.TlsProvisionError as exc:
+    print(f"SELF_SIGNED_ERROR: {exc}", flush=True)
+    sys.exit(1)
+action = result["action"]
+if action == "generated":
+    print(f"generated a self-signed certificate for {host} "
+          f"(fingerprint sha256:{result.get('fingerprint')}) - hosted MCP "
+          "clients will NOT trust it", flush=True)
+elif action == "rotated":
+    # ensure_self_signed already warned about the fingerprint change via
+    # its default logger; surface the reason again for the installer log.
+    print(f"ROTATED the self-signed certificate: {result.get('reason')}", flush=True)
+else:
+    print(f"reused the existing self-signed certificate for {host} "
+          f"(fingerprint sha256:{result.get('fingerprint')})", flush=True)
+PY
+  chmod 0600 "$KEY_OUT" 2>/dev/null || true
 fi
 fi  # end RUN_TLS_PROVISION
 
@@ -1891,15 +2005,23 @@ printf '\033[1mUAEG installed successfully.\033[0m\n'
 echo
 EFFECTIVE_DASH_SCHEME="http"
 [[ "$EFFECTIVE_DASH_TLS" == "true" ]] && EFFECTIVE_DASH_SCHEME="https"
+EFFECTIVE_HOST_DISPLAY="$EFFECTIVE_HOST"
+EFFECTIVE_DASH_BIND_DISPLAY="$EFFECTIVE_DASH_BIND"
+case "$EFFECTIVE_HOST" in
+  *:*) EFFECTIVE_HOST_DISPLAY="[${EFFECTIVE_HOST}]" ;;   # IPv6 literal (A8)
+esac
+case "$EFFECTIVE_DASH_BIND" in
+  *:*) [[ "$EFFECTIVE_DASH_BIND" != "::" ]] && EFFECTIVE_DASH_BIND_DISPLAY="[${EFFECTIVE_DASH_BIND}]" ;;
+esac
 case "$EFFECTIVE_DASH_BIND" in
   0.0.0.0|::)
-    echo "  Dashboard    : ${EFFECTIVE_DASH_SCHEME}://${EFFECTIVE_HOST}:${EFFECTIVE_DASH_PORT} (public - password login + HTTPS)" ;;
+    echo "  Dashboard    : ${EFFECTIVE_DASH_SCHEME}://${EFFECTIVE_HOST_DISPLAY}:${EFFECTIVE_DASH_PORT} (public - password login + HTTPS)" ;;
   127.0.0.1|localhost)
     echo "  Dashboard    : ${EFFECTIVE_DASH_SCHEME}://127.0.0.1:${EFFECTIVE_DASH_PORT} (loopback only - NOT reachable from other machines)" ;;
   *)
-    echo "  Dashboard    : ${EFFECTIVE_DASH_SCHEME}://${EFFECTIVE_DASH_BIND}:${EFFECTIVE_DASH_PORT} (LAN bind - reachable only from that interface)" ;;
+    echo "  Dashboard    : ${EFFECTIVE_DASH_SCHEME}://${EFFECTIVE_DASH_BIND_DISPLAY}:${EFFECTIVE_DASH_PORT} (LAN bind - reachable only from that interface)" ;;
 esac
-echo "  MCP endpoint : https://${EFFECTIVE_HOST}:${EFFECTIVE_MCP_PORT}/mcp"
+echo "  MCP endpoint : https://${EFFECTIVE_HOST_DISPLAY}:${EFFECTIVE_MCP_PORT}/mcp"
 echo "  Config       : $CONFIG_FILE"
 echo "  Data         : $DATA_DIR"
 echo "  TLS mode     : $EFFECTIVE_TLS_MODE"
@@ -1921,7 +2043,7 @@ echo "  1. Create an agent key:"
 echo "       uaeg generate                     # name defaults to this server's hostname"
 echo "       uaeg generate --name \"Claude\"      # or set an explicit name"
 echo "  2. Configure your hosted agent's MCP connector:"
-echo "       URL:                  https://${EFFECTIVE_HOST}:${EFFECTIVE_MCP_PORT}/mcp"
+echo "       URL:                  https://${EFFECTIVE_HOST_DISPLAY}:${EFFECTIVE_MCP_PORT}/mcp"
 echo "       Authentication:       Bearer token (the generated uaeg_... secret)"
 echo "  3. Verify health:"
 echo "       uaeg doctor"

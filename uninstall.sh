@@ -23,7 +23,7 @@ INSTALL_DIR="/opt/uaeg"
 CONFIG_DIR="/etc/uaeg"
 DATA_DIR="/var/lib/uaeg"
 BACKUPS_DIR="/var/backups/uaeg"
-UPGRADE_CACHE_DIR="/var/lib/uaeg/upgrade"
+UPGRADE_CACHE_DIR=""          # derived from DATA_DIR below (P3, F-11)
 PURGE=0
 
 # Original command line, preserved verbatim (audit 2026-12-12, S1).
@@ -80,20 +80,46 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+# P3 (audit 2026-12-13, F-11): the upgrade cache lives under the DATA dir
+# (the updater follows UAEG_DATA_DIR), not a hardcoded /var/lib path.
+UPGRADE_CACHE_DIR="${DATA_DIR%/}/upgrade"
+
+# P3 (F-11): a concurrent install/upgrade fighting an uninstall corrupts
+# the installation - take the same lock the updaters use when available.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"/var/lock/uaeg-uninstall.lock"
+  if ! flock -n 9; then
+    echo "ERROR: another UAEG installer/updater is running - try again after it finishes" >&2
+    exit 1
+  fi
+fi
+
 say "stopping and removing the UAEG service"
-# init-system aware stop/disable (systemd on Debian/RHEL, OpenRC on Alpine)
+# P3 (F-11): on hosts with BOTH systemctl and rc-service present (some
+# containers/migration setups) the OpenRC artifacts were never removed -
+# stop through every manager present and remove BOTH unit files.
 if command -v systemctl >/dev/null 2>&1; then
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   systemctl disable "$SERVICE_NAME" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE_NAME}.service" "/lib/systemd/system/${SERVICE_NAME}.service"
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    warn "the service is STILL ACTIVE after the stop attempt"
+    warn "files will be removed from under the running daemon - kill it manually if needed"
+  fi
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service" "/lib/systemd/system/${SERVICE_NAME}.service" \
+        "/usr/lib/systemd/system/${SERVICE_NAME}.service"
   systemctl daemon-reload || true
-elif command -v rc-service >/dev/null 2>&1; then
+fi
+if command -v rc-service >/dev/null 2>&1; then
   rc-service "$SERVICE_NAME" stop 2>/dev/null || true
   rc-update del "$SERVICE_NAME" default 2>/dev/null || true
   rm -f "/etc/init.d/${SERVICE_NAME}"
-else
+fi
+if ! command -v systemctl >/dev/null 2>&1 && ! command -v rc-service >/dev/null 2>&1; then
   warn "no init system found (systemd/OpenRC) - nothing to stop"
 fi
+# P3 (F-11): the certbot renewal hook installed by install.sh must not
+# outlive the installation (it would restart a nonexistent service).
+rm -f /etc/letsencrypt/renewal-hooks/deploy/uaeg.sh 2>/dev/null || true
 
 say "removing application files: $INSTALL_DIR"
 safe_rm "$INSTALL_DIR"

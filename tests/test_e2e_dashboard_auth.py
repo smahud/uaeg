@@ -19,11 +19,9 @@ config/data directories, covering the master-prompt acceptance matrix:
 from __future__ import annotations
 
 import json
-import socket
 import ssl
 import subprocess
 import sys
-import time
 import urllib.request
 
 import httpx

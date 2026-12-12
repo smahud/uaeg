@@ -136,7 +136,6 @@ def test_job_survives_manager_shutdown(job_env):
 def test_job_reattach_after_restart(job_env):
     """A running job survives a manager restart and gets finalized."""
     store, manager = job_env
-    from uaeg import paths
 
     async def scenario():
         job = manager.spawn("sleep 2 && echo survived")
@@ -159,7 +158,6 @@ def test_job_reattach_after_restart(job_env):
 def test_job_interrupted_after_reboot_like_kill(job_env):
     """Dead pid + no exit file => interrupted (reboot semantics)."""
     store, manager = job_env
-    from uaeg import paths
 
     async def scenario():
         job = manager.spawn("sleep 30")

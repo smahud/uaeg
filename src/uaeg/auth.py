@@ -43,6 +43,18 @@ def extract_bearer_token(headers: Any) -> str | None:
     return token or None
 
 
+def count_authorization_headers(scope_headers: list[tuple[bytes, bytes]]) -> int:
+    """Number of Authorization headers in a raw ASGI header list.
+
+    ASGI header names are always lowercase bytes. A request carrying MORE
+    THAN ONE Authorization header is ambiguous (request-smuggling
+    vector): proxies and stacks disagree on which value wins. UAEG rejects
+    the request outright instead of silently picking a winner (B, audit
+    2026-12-13).
+    """
+    return sum(1 for name, _ in scope_headers if name == b"authorization")
+
+
 def resolve_key(token: str | None, store: Store) -> dict[str, Any] | None:
     """Return the active key record for a bearer token, else None."""
     if not token:
@@ -68,12 +80,42 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
+        raw_headers = list(scope.get("headers", []))
+
+        # Duplicate Authorization headers are ambiguous (request smuggling):
+        # different stacks pick different values. Reject the request instead
+        # of silently collapsing the duplicates (fail closed).
+        if count_authorization_headers(raw_headers) > 1:
+            log.warning(
+                "rejected MCP request with %d Authorization headers (ambiguous)",
+                count_authorization_headers(raw_headers),
+            )
+            await _send_json(
+                send,
+                400,
+                {
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32600,
+                        "message": "Bad Request: multiple Authorization headers",
+                    },
+                    "id": None,
+                },
+            )
+            return
+
         headers = {
             k.decode("latin-1").lower(): v.decode("latin-1")
-            for k, v in scope.get("headers", [])
+            for k, v in raw_headers
         }
         token = extract_bearer_token(headers)
-        key = resolve_key(token, self.store)
+        try:
+            key = resolve_key(token, self.store)
+        except Exception:  # noqa: BLE001 - B (audit 2026-12-13): a database
+            # failure during authentication must DENY, never crash the
+            # listener or fall back to an unauthenticated pass.
+            log.exception("key resolution failed - denying the request")
+            key = None
         if key is None:
             reason = "missing" if not token else "invalid or revoked"
             await _send_json(

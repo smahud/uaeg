@@ -491,6 +491,61 @@ class Store:
         except sqlite3.DatabaseError as exc:
             return f"failed: {exc}"
 
+    @staticmethod
+    def quick_check_on(path: Path | str) -> str:
+        """Integrity check an EXTERNAL database file (e.g. a fresh backup)."""
+        try:
+            conn = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                return str(row[0]) if row else "unknown"
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError as exc:
+            return f"failed: {exc}"
+        except OSError as exc:
+            return f"failed: {exc}"
+
+    @_locked
+    def backup(self, dest: Path | str) -> Path:
+        """Write a transactionally consistent snapshot to ``dest``.
+
+        D3 (audit 2026-12-13): uses the SQLite online backup API - safe while
+        the service is running (readers/writers keep working) and never
+        copies a torn WAL state. The destination is written under a 0600
+        umask (it contains key verifiers and audit history). Raises
+        sqlite3.DatabaseError/OSError on failure; the destination is only
+        replaced on success (tmp + rename).
+        """
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        _old_umask = os.umask(0o077)
+        try:
+            target = sqlite3.connect(str(tmp))
+            try:
+                with target:
+                    self._db.backup(target)
+                target.execute("PRAGMA journal_mode=DELETE")
+                target.close()
+            finally:
+                try:
+                    target.close()
+                except sqlite3.DatabaseError:
+                    pass
+            os.replace(tmp, dest)
+        finally:
+            os.umask(_old_umask)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+        return dest
+
     # ------------------------------------------------------------------
     @_locked
     def close(self) -> None:

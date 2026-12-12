@@ -247,6 +247,22 @@ sudo systemctl restart uaeg                   # changes take effect on restart
 
 See [CONFIGURATION.md](./CONFIGURATION.md) for the full schema.
 
+### `uaeg db backup` / `uaeg db check`
+
+```bash
+sudo uaeg db backup                 # -> /var/lib/uaeg/uaeg-backup-<timestamp>.db
+sudo uaeg db backup --out /root/my-backup.db
+sudo uaeg db check                  # -> quick_check: ok
+```
+
+`db backup` writes a transactionally consistent snapshot through the SQLite
+online backup API — safe to run while the service is up (readers and writers
+keep working; no WAL tearing). The backup is written 0600 (it contains key
+verifiers and audit history), the write is atomic (tmp + rename), and every
+backup is integrity-verified (`quick_check`) before the command reports
+success. See [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) for the restore
+procedure.
+
 ### `uaeg version`
 
 Prints the installed version, e.g. `uaeg 0.2.0`.
@@ -535,6 +551,21 @@ The job never noticed the disconnect. Job IDs can also be found from the CLI
 gone, so the job manager marks unaccounted-for jobs `interrupted` instead of falsely
 reporting `running`. Metadata and any output captured before the interruption remain
 readable via `job_status`/`job_output`.
+
+**PID identity (2026-12-13 hardening):** a running job is only trusted — and a
+`job_cancel` only signals its process group — when identity is PROVEN: the stamped
+kernel boot id matches AND the shim's process start time (`/proc/<pid>/stat` field 22)
+matches the stamped value. Pids are recycled within minutes on a busy host; liveness
+alone never justifies a kill signal. A job whose pid identity cannot be proven is
+marked `interrupted`/`cancelled` without signalling anything.
+
+**Bounded job output (2026-12-13 hardening):** each background job's `stdout`/`stderr`
+files are capped at `exec.max_job_output_bytes` (default 64 MiB per stream). When a job
+produces more, the shim keeps draining (so the command never blocks) but stops writing
+to disk, and records the discarded byte count in `<stream>.truncated`;
+`job_output` then reports `"truncated_on_disk": true`. Finished job directories are
+additionally pruned on service start (default: older than 14 days or beyond the
+newest 400) — running jobs are never touched.
 
 Note the asymmetry with terminals: **jobs survive server restarts; PTY sessions do not.**
 

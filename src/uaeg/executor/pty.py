@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 import warnings
-from typing import Any, Callable
+from typing import Any
 
 from .. import security as _security
 from ..db import Store
@@ -97,6 +97,12 @@ class TerminalSession:
         # Serializes the closed check-then-set + fd swap across the event-loop
         # thread and to_thread termination workers (B-7).
         self._close_lock = threading.Lock()
+        # C2 (audit 2026-12-13): feed() is called from BOTH the event-loop
+        # reader and the to_thread termination drain (_terminate ->
+        # _drain_and_close); an interleaved += on the shared ring buffer
+        # could scramble output ordering across threads. GIL-atomic per op,
+        # but the pair (append, trim) must be atomic together.
+        self._feed_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     @property
@@ -109,10 +115,11 @@ class TerminalSession:
         return not self.closed
 
     def feed(self, data: bytes) -> None:
-        self._total_bytes += len(data)
-        self._buffer += data
-        if len(self._buffer) > self._buffer_cap:
-            del self._buffer[: len(self._buffer) - self._buffer_cap]
+        with self._feed_lock:
+            self._total_bytes += len(data)
+            self._buffer += data
+            if len(self._buffer) > self._buffer_cap:
+                del self._buffer[: len(self._buffer) - self._buffer_cap]
         self.last_activity = time.time()
 
     def read_since(self, since_seq: int, limit: int = 262_144) -> tuple[str, int, bool]:
@@ -327,14 +334,55 @@ class SessionManager:
             self._reap_loop(session), name=f"uaeg-pty-reap-{session_id[:8]}"
         )
 
-        self.store.insert_session(
-            session_id=session_id,
-            command=command or f"{shell} (interactive)",
-            cwd=cwd,
-            pid=pid,
-            key_id=key_id,
-            key_name=key_name,
-        )
+        # C2 (audit 2026-12-13): if the DB row cannot be persisted (locked
+        # database, full disk), do NOT leave an orphaned shell behind. The
+        # session was already registered, reader armed and reaper started,
+        # and the agent would NEVER learn the session_id (the error replaces
+        # the response) - the shell would linger unmanaged until it exits
+        # on its own. Terminate the child, unwind every registration, then
+        # surface a clean SessionError (mirrors the V-3 job-shim fix).
+        try:
+            self.store.insert_session(
+                session_id=session_id,
+                command=command or f"{shell} (interactive)",
+                cwd=cwd,
+                pid=pid,
+                key_id=key_id,
+                key_name=key_name,
+            )
+        except Exception as exc:
+            log.error(
+                "session %s could not be recorded; killing child pid %d: %s",
+                session_id, pid, exc,
+            )
+            self.sessions.pop(session_id, None)
+            try:
+                loop.remove_reader(master_fd)
+            except (RuntimeError, ValueError, NotImplementedError, OSError):
+                pass
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            # Mark closed with the same fd-swap semantics as _mark_exited
+            # (the _close_lock guard prevents the reader/reaper double-closing
+            # the fd). The reaper task is deliberately KEPT alive: it reaps
+            # the dying child on its next WNOHANG poll (no zombie leak).
+            with session._close_lock:
+                session.closed = True
+                session.closed_at = time.monotonic()
+                session.master_fd = -1
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            raise SessionError(
+                f"the session could not be recorded (database error): {exc}"
+            ) from exc
         log.info(
             "session %s opened (pid %d, %s)",
             session_id[:12],
@@ -687,12 +735,22 @@ class SessionManager:
             os.killpg(session.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-        try:
-            pid, status = os.waitpid(session.pid, 0)
+        # C2 (audit 2026-12-13): the final reap is BOUNDED. A plain
+        # blocking waitpid(pid, 0) could pin this worker thread forever on
+        # a child stuck in uninterruptible sleep (D-state); the SIGKILL was
+        # already sent, the session is already closed, and the _reap_loop
+        # task (WNOHANG) collects the status as soon as the kernel releases
+        # it - no waitpid here may block without a deadline.
+        reap_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reap_deadline:
+            try:
+                pid, status = os.waitpid(session.pid, os.WNOHANG)
+            except ChildProcessError:
+                break
             if pid == session.pid:
                 session._set_exit_code(status)
-        except (ChildProcessError, OSError):
-            pass
+                break
+            time.sleep(0.05)
         self._drain_and_close(session)
 
     # ------------------------------------------------------------------

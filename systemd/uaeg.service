@@ -16,6 +16,11 @@ Environment=UAEG_DATA_DIR=/var/lib/uaeg
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=20
+# Defense-in-depth for the SQLite -wal/-shm sidecars and job output files:
+# they are created by the service and must never be world-readable (the
+# application also chmods them; P3 audit 2026-12-13 - sync with the unit
+# install.sh generates).
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

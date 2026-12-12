@@ -27,6 +27,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,58 @@ def _boot_id() -> str:
             return fh.read().strip()
     except OSError:
         return ""
+
+
+def _proc_start_time(pid: int | None) -> int | None:
+    """The kernel start time (clock ticks) of a live process, or None.
+
+    C3 (audit 2026-12-13): pid liveness ALONE - even within the same boot -
+    cannot prove a persisted pid still refers to the process UAEG spawned:
+    pids are recycled within minutes on a busy host. The 22nd field of
+    /proc/<pid>/stat (starttime) is unique per process incarnation, so
+    (boot_id, pid, starttime) together prove identity. /proc is required
+    for this guarantee; without it we conservatively return None and the
+    caller keeps the boot-id-only guard.
+    """
+    if not pid:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as fh:
+            stat = fh.read()
+        tail = stat.rsplit(")", 1)
+        if len(tail) != 2:
+            return None
+        fields = tail[1].split()
+        # fields[0] is 'state' (3rd stat field); starttime is the 22nd ->
+        # offset 19 from the state field.
+        return int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _pid_identity_matches(pid: int | None, expected_start: int | None) -> bool:
+    """True when the pid is alive AND (when known) started at expected_start.
+
+    Legacy rows without a stamped start time (pre-1.1.1) fall back to the
+    boot-id-guarded liveness check - the previous behavior.
+    """
+    if not pid:
+        return False
+    if not _pid_alive(pid):
+        return False
+    if expected_start is None:
+        return True  # legacy row: cannot disprove; boot-id guard still applies
+    return _proc_start_time(pid) == expected_start
+
+
+def _rmtree_quiet(path: Path) -> bool:
+    """Best-effort rmtree; True when the tree was removed."""
+    try:
+        shutil.rmtree(path)
+        return True
+    except OSError as exc:
+        log.warning("job retention: could not remove %s: %s", path, exc)
+        return False
 
 
 def _group_alive(pgid: int) -> bool:
@@ -136,10 +189,18 @@ class JobRuntime:
 
 
 class JobManager:
-    def __init__(self, store: Store, shell: str = "/bin/bash", poll_interval: float = 0.5):
+    def __init__(
+        self,
+        store: Store,
+        shell: str = "/bin/bash",
+        poll_interval: float = 0.5,
+        max_output_bytes: int = 67_108_864,
+    ):
         self.store = store
         self.shell = shell
         self.poll_interval = poll_interval
+        # C4: per-stream on-disk job output cap (from exec.max_job_output_bytes).
+        self.max_output_bytes = max_output_bytes
         self._runtime: dict[str, JobRuntime] = {}
         self._started_at = time.monotonic()
         # Lazy, cached probe result for transient-scope support (None = not
@@ -218,6 +279,11 @@ class JobManager:
             pass
 
         full_env = os.environ.copy()
+        # C4 (audit 2026-12-13): bounded background-job output. The shim
+        # stops appending to stdout/stderr once a stream reaches this many
+        # bytes (truncation is recorded in <stream>.truncated) - a runaway
+        # `yes` background job can no longer fill the disk.
+        full_env["UAEG_JOB_OUTPUT_CAP"] = str(self.max_output_bytes)
         if env:
             for k, v in env.items():
                 full_env[k] = str(v)
@@ -321,6 +387,17 @@ class JobManager:
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
             raise JobError(f"job could not be recorded (database error): {exc}") from exc
+        # C3: stamp the shim's process start time next to the boot id so a
+        # later restart can PROVE the pid still belongs to our shim (pid
+        # recycling within the same boot makes liveness alone untrustworthy).
+        try:
+            start_time = _proc_start_time(proc.pid)
+            if start_time is not None:
+                (job_dir / "pid_start").write_text(
+                    f"{start_time}\n", encoding="ascii"
+                )
+        except OSError:
+            pass
         runtime = JobRuntime(job_id=job_id, shim_pid=proc.pid, proc=proc)
         self._runtime[job_id] = runtime
         runtime.task = asyncio.get_running_loop().create_task(
@@ -400,12 +477,20 @@ class JobManager:
         with open(path, "rb") as fh:
             fh.seek(offset)
             data = fh.read(limit)
+        # C4: surface on-disk truncation recorded by the shim (a runaway
+        # command had its output capped at exec.max_job_output_bytes).
+        truncated = False
+        try:
+            truncated = (paths.jobs_dir() / job_id / f"{stream}.truncated").is_file()
+        except OSError:
+            pass
         return {
             "job_id": job_id,
             "stream": stream,
             "data": data.decode("utf-8", errors="replace"),
             "offset": offset + len(data),
             "available": size,
+            "truncated_on_disk": truncated,
             "status": job["status"],
             "exit_code": job.get("exit_code"),
         }
@@ -441,7 +526,8 @@ class JobManager:
         self.store.update_job(job_id, "cancelled", exit_code=None, finished=True)
 
         pid = job.get("pid")
-        if pid:
+        identity_ok = self._job_identity_proven(job, job_id)
+        if pid and identity_ok:
             # Kill the whole process group (shim + command tree). Escalation
             # to SIGKILL is decided by ACTUAL process-group liveness (B-3):
             # the status row was already set to 'cancelled' above, so checking
@@ -458,6 +544,18 @@ class JobManager:
                 await asyncio.sleep(0.4)
                 if not _group_alive(pid):
                     break
+        elif pid and not identity_ok:
+            # C3 (audit 2026-12-13): the persisted pid no longer provably
+            # belongs to our shim (recycled within the same boot, or a stale
+            # pre-stamp row on a long-running host). NEVER signal it - an
+            # unproven kill would target an unrelated, possibly root-owned
+            # process group. The DB row is already 'cancelled'; the orphaned
+            # process, if any, is left to the operator.
+            log.warning(
+                "job %s: pid %s identity could not be proven (boot_id/start"
+                "-time mismatch) - NOT signalling it; it is NOT our process",
+                job_id, pid,
+            )
 
         # If the process actually finished concurrently, prefer its exit code.
         exit_code = self._read_exit_file(job_id)
@@ -555,6 +653,109 @@ class JobManager:
         except (OSError, ValueError):
             return None
 
+    def _read_pid_start(self, job_id: str) -> int | None:
+        """The stamped process start time for a job dir (None when absent)."""
+        try:
+            return int(
+                (paths.jobs_dir() / job_id / "pid_start")
+                .read_text(encoding="ascii")
+                .strip()
+            )
+        except (OSError, ValueError):
+            return None
+
+    def _job_identity_proven(self, job: dict[str, Any], job_id: str) -> bool:
+        """C3: prove (boot_id, pid, start time) all refer to OUR shim.
+
+        A pid is only signalled when the stamped boot id matches the current
+        boot AND the live process's start time matches the stamped one (or
+        the row predates stamping and cannot be disproven).
+        """
+        pid = job.get("pid")
+        if not pid:
+            return False
+        job_dir = paths.jobs_dir() / job_id
+        stamped_boot = ""
+        try:
+            stamped_boot = (job_dir / "boot_id").read_text(encoding="ascii").strip()
+        except OSError:
+            pass
+        current_boot = _boot_id()
+        if stamped_boot and current_boot and stamped_boot != current_boot:
+            return False  # different kernel boot: pid was recycled
+        return _pid_identity_matches(pid, self._read_pid_start(job_id))
+
+    # ------------------------------------------------------------------
+    # Retention (C4): bounded job artifact storage
+    # ------------------------------------------------------------------
+    def cleanup_job_artifacts(
+        self, keep_days: int = 14, keep_count: int = 400
+    ) -> dict[str, int]:
+        """Delete job output directories beyond the retention policy.
+
+        Only FINALIZED jobs (completed/failed/cancelled/interrupted) are ever
+        removed - a running job's dir is never touched. Deletes, in order:
+        (1) finalized jobs older than ``keep_days`` (by DB started_at), then
+        (2) the oldest finalized dirs beyond ``keep_count``. Orphan dirs with
+        no DB row at all are treated as finalized debris and removed after
+        the same keep_days window (mtime-based). Runs at server startup so a
+        long-lived VPS cannot accumulate unbounded job output (C4).
+        """
+        removed = {"expired": 0, "over_count": 0, "orphans": 0}
+        jobs_dir = paths.jobs_dir()
+        if not jobs_dir.is_dir():
+            return removed
+        try:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(days=keep_days)
+            ).isoformat(timespec="milliseconds")
+            rows = self.store.list_jobs(limit=100_000)
+        except Exception:  # noqa: BLE001 - retention is best-effort
+            log.exception("job retention: could not read the jobs table")
+            return removed
+        by_id = {r["job_id"]: r for r in rows}
+        now = time.time()
+        for entry in list(jobs_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            row = by_id.get(entry.name)
+            if row is None:
+                # No DB row: debris from a crash/failed spawn. Keep the same
+                # grace window via mtime, then remove.
+                try:
+                    age_days = (now - entry.stat().st_mtime) / 86400
+                except OSError:
+                    continue
+                if age_days > keep_days:
+                    if _rmtree_quiet(entry):
+                        removed["orphans"] += 1
+                continue
+            if row["status"] == "running":
+                continue  # never touch a running job's artifacts
+            if (row.get("started_at") or "") < cutoff:
+                if _rmtree_quiet(entry):
+                    removed["expired"] += 1
+        # Enforce the count cap over the remaining finalized dirs (oldest
+        # first). Running jobs are exempt.
+        finalized = sorted(
+            (
+                (r.get("started_at") or "", name)
+                for name, r in by_id.items()
+                if r["status"] != "running" and (jobs_dir / name).is_dir()
+            ),
+        )
+        excess = len(finalized) - keep_count
+        for _, name in finalized[: max(0, excess)]:
+            if _rmtree_quiet(jobs_dir / name):
+                removed["over_count"] += 1
+        if any(removed.values()):
+            log.info(
+                "job artifact retention: removed %d expired, %d over-count, "
+                "%d orphan dir(s)",
+                removed["expired"], removed["over_count"], removed["orphans"],
+            )
+        return removed
+
     def reattach(self) -> dict[str, int]:
         """Reconcile persisted job metadata with actual process state."""
         counts = {"running": 0, "finalized": 0, "interrupted": 0}
@@ -587,6 +788,21 @@ class JobManager:
                 counts["finalized"] += 1
                 continue
             if pid and _pid_alive(pid):
+                # C3 (audit 2026-12-13): prove the pid is still OUR shim
+                # before re-attaching a watcher. Liveness alone is not
+                # identity: a recycled pid (same boot, shim died earlier)
+                # would make the watcher - and a later cancel() - target an
+                # unrelated process.
+                stamped_start = self._read_pid_start(job_id)
+                if stamped_start is not None and _proc_start_time(pid) != stamped_start:
+                    self.store.update_job(job_id, "interrupted", finished=True)
+                    counts["interrupted"] += 1
+                    log.warning(
+                        "job %s marked interrupted (pid %s is a DIFFERENT "
+                        "process now - start-time mismatch; pid recycling)",
+                        job_id, pid,
+                    )
+                    continue
                 runtime = JobRuntime(job_id=job_id, shim_pid=pid)
                 self._runtime[job_id] = runtime
                 runtime.task = asyncio.get_running_loop().create_task(

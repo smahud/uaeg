@@ -23,7 +23,6 @@ import os
 import signal
 import sqlite3
 import ssl
-import subprocess
 import sys
 
 import uvicorn
@@ -35,6 +34,11 @@ from .dashboard import build_dashboard_asgi_app
 from .db import Store
 from .logging_util import setup_logging
 from .runtime import Runtime
+from .tlsutil import (
+    ensure_self_signed,
+    expiry_warning_if_due,
+    is_loopback_bind,
+)
 
 log = logging.getLogger("uaeg.server")
 
@@ -95,8 +99,12 @@ def _build_ssl_context(
 
     Returns ``(cert_path, key_path, ssl_ctx)``. The context is ``None`` ONLY
     when the explicit UAEG_DEV_INSECURE_HTTP=1 development escape hatch is
-    set (documented dev-only; never for production - PRD FR-017).
+    set AND both listeners are loopback-bound (enforced by
+    ``_check_dev_http_guard``; never for production - PRD FR-017).
     """
+    # A7: the dev escape hatch must be validated BEFORE it is honored, so a
+    # non-loopback bind fails closed instead of serving plaintext HTTP.
+    _check_dev_http_guard(config)
     if os.environ.get("UAEG_DEV_INSECURE_HTTP") == "1":
         log.warning(
             "UAEG_DEV_INSECURE_HTTP=1 set: serving MCP over plain HTTP "
@@ -140,55 +148,76 @@ def _resolve_tls_paths(config: Config) -> tuple[str | None, str | None]:
     if tls.mode == "certbot":
         base = f"/etc/letsencrypt/live/{config.public_host}"
         return f"{base}/fullchain.pem", f"{base}/privkey.pem"
-    # self-signed
+    # self-signed: provisioned through uaeg.tlsutil - the SAME single
+    # source of truth the installer uses (previously two diverging openssl
+    # invocations produced mismatched/invalid certificates; audit
+    # 2026-12-13, A1).
     return str(paths.tls_dir() / "self-signed.crt"), str(paths.tls_dir() / "self-signed.key")
 
 
 def _ensure_self_signed(config: Config) -> None:
-    """Generate a self-signed certificate if absent (openssl CLI)."""
+    """Provision the self-signed pair via uaeg.tlsutil (validate/reuse/rotate).
+
+    Delegates to the shared module: the certificate is REUSED only when it
+    parses, the key matches, a SAN covers the configured host and it is not
+    close to expiry; otherwise it is rotated with a loud warning that the
+    client-visible fingerprint changes (A3/A4 - never silently). An
+    unprovisionable pair fails startup (fail closed).
+    """
     cert = paths.tls_dir() / "self-signed.crt"
     key = paths.tls_dir() / "self-signed.key"
-    if cert.exists() and key.exists():
-        return
-    paths.tls_dir().mkdir(parents=True, exist_ok=True)
     host = config.public_host
-    # Add SAN for both DNS and IP forms so either works.
-    san = f"subjectAltName=DNS:{host}"
     try:
-        import ipaddress
+        from .tlsutil import TlsProvisionError, certificate_summary
 
-        ipaddress.ip_address(host)
-        san = f"subjectAltName=IP:{host}"
-    except ValueError:
-        pass
-    cmd = [
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-days", "397",
-        "-nodes", "-subj", f"/CN={host}", "-addext", san,
-        "-keyout", str(key), "-out", str(cert),
-    ]
-    log.warning(
-        "generating SELF-SIGNED certificate for %s - hosted MCP clients will "
-        "not trust it; use a domain + certbot or manual certificates for "
-        "production agent connections", host,
-    )
-    proc = None
-    try:
-        # C6 (audit 2026-12-12): bound the generation (a wedged openssl must
-        # not block startup indefinitely) and fail with an actionable message
-        # when the binary is missing (minimal Alpine/containers images).
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired as exc:
+        result = ensure_self_signed(cert, key, host)
+    except TlsProvisionError as exc:
         raise ConfigError(
-            "openssl self-signed certificate generation timed out after 60 s"
+            f"self-signed TLS provisioning failed for host {host!r}: {exc}. "
+            "Install the openssl package and restart the service."
         ) from exc
-    except OSError as exc:
+    if result["action"] in ("generated", "rotated"):
+        log.warning(
+            "self-signed certificate %s for %s (fingerprint sha256:%s) - "
+            "hosted MCP clients will NOT trust it; import the fingerprint or "
+            "use a domain + certbot / manual certificates for production",
+            result["action"], host, result.get("fingerprint"),
+        )
+    else:
+        try:
+            log.info(
+                "self-signed certificate reused for %s (fingerprint sha256:%s)",
+                host, certificate_summary(cert).get("fingerprint_sha256"),
+            )
+        except Exception:  # noqa: BLE001 - informational only
+            pass
+
+
+def _check_dev_http_guard(config: Config) -> None:
+    """A7: UAEG_DEV_INSECURE_HTTP=1 is a LOCAL DEVELOPMENT escape hatch.
+
+    Plain HTTP must never carry bearer tokens or dashboard credentials off
+    the machine. Serving (or exposing the dashboard) on a non-loopback
+    interface with the escape hatch set is refused at startup - previously
+    only a log warning was emitted while 0.0.0.0 binds happily served
+    bearer keys over plaintext HTTP (audit 2026-12-13, P1).
+    """
+    if os.environ.get("UAEG_DEV_INSECURE_HTTP") != "1":
+        return
+    exposed = []
+    if not is_loopback_bind(config.mcp.bind):
+        exposed.append(f"MCP listener bind {config.mcp.bind}")
+    if not is_loopback_bind(config.dashboard.bind):
+        exposed.append(f"dashboard bind {config.dashboard.bind}")
+    if exposed:
         raise ConfigError(
-            "openssl is not available on this host "
-            f"({exc.strerror or exc}). Install the openssl package "
-            "and restart the service."
-        ) from exc
-    if proc.returncode != 0:
-        raise ConfigError(f"openssl self-signed certificate generation failed: {proc.stderr.strip()}")
+            "UAEG_DEV_INSECURE_HTTP=1 (plain HTTP) is only permitted when "
+            "BOTH listeners are bound to loopback. Refusing to start with: "
+            + ", ".join(exposed)
+            + " - plain HTTP must never expose bearer tokens or the "
+            "dashboard to a network. Remove the escape hatch and configure "
+            "TLS (tls.mode)."
+        )
 
 
 async def _amain(config: Config) -> int:
@@ -214,6 +243,30 @@ async def _amain(config: Config) -> int:
     except sqlite3.DatabaseError:
         log.exception("audit log retention failed (non-fatal)")
 
+    # Job-artifact retention (C4, audit 2026-12-13): bounded on-disk job
+    # output (capped per stream by the shim at exec.max_job_output_bytes,
+    # plus this age/count pass over finished job directories).
+    try:
+        runtime.jobs.cleanup_job_artifacts()
+    except Exception:  # noqa: BLE001 - retention is best-effort at startup
+        log.exception("job artifact retention failed (non-fatal)")
+
+    # Disk-space guard (D4, audit 2026-12-13): a nearly-full data filesystem
+    # is the precondition for database corruption and lost writes - say it
+    # loudly BEFORE anything is written this run.
+    try:
+        import shutil as _shutil
+
+        free = _shutil.disk_usage(paths.data_dir()).free
+        if free < 256 * 1024 * 1024:
+            log.warning(
+                "LOW DISK: only %.0f MiB free under %s - free space to "
+                "protect the database and job output from corruption",
+                free / (1024 * 1024), paths.data_dir(),
+            )
+    except OSError:
+        pass
+
     # Reconcile persisted state with a possibly-restarted server.
     job_counts = runtime.jobs.reattach()
     session_count = runtime.sessions.startup_reconcile()
@@ -230,6 +283,15 @@ async def _amain(config: Config) -> int:
 
     tls_result = _build_ssl_context(config)
     cert_path, key_path, ssl_ctx = tls_result
+
+    # A3: expiry must never be silent for operator-provided/certbot
+    # certificates either - the self-signed path rotates itself via
+    # tlsutil.ensure_self_signed; manual/certbot pairs only get a loud
+    # warning at startup (renewal is the operator's / certbot's job).
+    if ssl_ctx is not None and config.tls.mode in ("manual", "certbot"):
+        expiry = expiry_warning_if_due(cert_path) if cert_path else None
+        if expiry:
+            log.warning("TLS certificate expiring soon: %s", expiry)
 
     # Dashboard TLS: same certificate material as the MCP listener.
     dash_cert = dash_key = None
@@ -294,7 +356,7 @@ async def _amain(config: Config) -> int:
 
     # Dashboard security posture: say it loudly at startup.
     from . import dashauth as _dashauth
-    from .config import WILDCARD_BINDS as _WILDCARD
+    from .config import WILDCARD_BINDS as _WILDCARD_BINDS
 
     if _dashauth.password_is_configured():
         log.info(
@@ -303,7 +365,7 @@ async def _amain(config: Config) -> int:
             config.dashboard.session_idle_timeout_s,
             config.dashboard.session_absolute_timeout_s,
         )
-    elif config.dashboard.bind not in _WILDCARD:
+    elif config.dashboard.bind not in _WILDCARD_BINDS:
         log.warning(
             "dashboard has NO password (legacy unauthenticated mode). It is "
             "reachable only on the private bind %s. Run 'sudo uaeg pass' to "

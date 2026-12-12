@@ -38,8 +38,33 @@ jobs:
           test -f install.sh  || { echo "::error::install.sh missing at tag $GITHUB_REF_NAME"; exit 1; }
           test -f upgrade.sh  || { echo "::error::upgrade.sh missing at tag $GITHUB_REF_NAME"; exit 1; }
           test -f updater.sh  || { echo "::error::updater.sh missing at tag $GITHUB_REF_NAME"; exit 1; }
-          test -f release/keys/uaeg-release-1.pub.pem || { echo "::error::release public key 1 missing"; exit 1; }
-          test -f release/keys/uaeg-release-2.pub.pem || { echo "::error::release public key 2 missing"; exit 1; }
+          # verify_release.py accepts ANY committed release key, so assert
+          # the FULL keyring is present (P3 audit 2026-12-13: the old check
+          # only required keys 1 and 2 while keys 3-5 are equally trusted).
+          for k in 1 2 3 4 5; do
+            test -f "release/keys/uaeg-release-${k}.pub.pem" \
+              || { echo "::error::release public key ${k} missing"; exit 1; }
+          done
+
+      - name: Verify the tagged commit passed CI on main
+        # Release gate (audit 2026-12-13, CI-5): a tag on an untested commit
+        # used to publish immediately - the workflow verified only the
+        # assets, never that the code had passed the test suite.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ci_ok=0
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
+                  --jq '[.check_runs[] | select(.conclusion == "success")] | length' 2>/dev/null || echo 0)"
+          if [ "$runs" != "0" ] && [ -n "$runs" ]; then
+            echo "found $runs successful check-run(s) on ${GITHUB_SHA}"
+            ci_ok=1
+          fi
+          if [ "$ci_ok" -eq 0 ]; then
+            echo "::error::the tagged commit ${GITHUB_SHA} has no successful CI check-runs."
+            echo "Push the commit to main first, wait for CI to pass, then tag."
+            exit 1
+          fi
 
       - name: Verify the installer pins this tag's version
         run: |

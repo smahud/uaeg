@@ -291,10 +291,9 @@ async def test_f5_jobs_spawn_in_scope_and_complete(tmp_path, monkeypatch, env):
 # ======================================================================
 def test_f2_doctor_shows_wildcard_mcp_bind(env, monkeypatch, capsys):
     from uaeg import cli
-    from uaeg.config import Config
     from uaeg.db import Store
     from uaeg import paths
-    from tests.conftest import free_port, write_test_config
+    from tests.conftest import write_test_config
 
     write_test_config(env, **{"mcp.bind": "0.0.0.0"})
     store = Store(paths.database_path())

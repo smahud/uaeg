@@ -13,7 +13,7 @@ overrides. The only environment variables UAEG recognizes are:
 |----------|--------|
 | `UAEG_CONFIG` | Path to the config file (default `/etc/uaeg/config.json`) |
 | `UAEG_DATA_DIR` | Override the data directory (default `/var/lib/uaeg`) |
-| `UAEG_DEV_INSECURE_HTTP` | When set to `1`, serves the MCP endpoint without TLS (a loud log warning is emitted). **Development only — never in production.** |
+| `UAEG_DEV_INSECURE_HTTP` | When set to `1`, serves the MCP endpoint without TLS. **Development only — never in production.** Since the 2026-12-13 hardening audit the service refuses to start if EITHER listener is bound to a non-loopback address while this is set (plain HTTP must never carry bearer tokens or the dashboard to a network) |
 
 If you relocate the data or config directory after installation, set the corresponding
 variable for both your shell and the systemd unit, or the service and CLI will disagree
@@ -54,6 +54,7 @@ Defaults shown; the config file needs only the keys you want to change.
     "default_timeout_s": 120,
     "max_output_bytes": 1048576,
     "max_sessions": 16,
+    "max_job_output_bytes": 67108864,
     "pty_buffer_bytes": 262144,
     "restricted_paths": []
   },
@@ -80,6 +81,7 @@ Defaults shown; the config file needs only the keys you want to change.
 | `exec.default_timeout_s` | integer | `120` | Default sync `shell_exec` timeout in seconds |
 | `exec.max_output_bytes` | integer | `1048576` | Per-stream capture cap (bytes) for synchronous `shell_exec` |
 | `exec.max_sessions` | integer | `16` | Maximum concurrent PTY sessions |
+| `exec.max_job_output_bytes` | integer | `67108864` | Per-stream on-disk cap (bytes) for background job `stdout`/`stderr` files. When a job produces more, the shim stops appending, drains the rest (so the command never blocks), and records a `<stream>.truncated` marker — a runaway `yes` background job can no longer fill the disk. Old configs without the field get the default (backward compatible) |
 | `exec.pty_buffer_bytes` | integer | `262144` | Per-session PTY output ring buffer (bytes) |
 | `exec.restricted_paths` | array | `[]` | Advisory restricted directories, communicated via `server_info` — **not a security boundary** (FR-014) |
 | `network.allowed_dashboard_cidrs` | array \| null | `null` | Optional CIDR allowlist for dashboard requests (e.g. `"192.168.1.0/24"`, `"10.0.0.0/8"`). Since 0.2.0 entries are validated at startup and an invalid entry refuses to start (fail closed); `null` disables the feature |

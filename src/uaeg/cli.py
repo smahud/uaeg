@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
 import ssl
 import sys
@@ -172,11 +173,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         url = "https://<HOST>:3902/mcp (config not found - run uaeg init or install.sh)"
     print(f"Agent key created: {material.name}  ({material.key_id})")
     print()
-    print(f"  Secret (shown ONCE, store it now):")
+    print("  Secret (shown ONCE, store it now):")
     print(f"    {material.secret}")
     print()
     print(f"  MCP endpoint : {url}")
-    print(f"  Header       : Authorization: Bearer <secret>")
+    print("  Header       : Authorization: Bearer <secret>")
     print(f"  Permissions  : {args.permissions}")
     return 0
 
@@ -246,8 +247,6 @@ def cmd_keys(args: argparse.Namespace) -> int:
 # jobs / sessions
 # ----------------------------------------------------------------------
 def cmd_jobs(args: argparse.Namespace) -> int:
-    from .executor.jobs import JobError
-
     store = _store()
     action = args.jobs_action
     if action == "list":
@@ -345,16 +344,46 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 # status / doctor
 # ----------------------------------------------------------------------
+def _detect_init_system() -> str:
+    """The host's init system: 'systemd' | 'openrc' | 'none' (F3).
+
+    Mirrors install.sh's detection so `uaeg status` / `uaeg doctor` manage
+    and report the service correctly on ALL supported platforms (Alpine
+    OpenRC hosts previously got 'unavailable' / a failing check).
+    """
+    if os.path.isdir("/run/systemd/system"):
+        return "systemd"
+    if shutil.which("openrc-run") or shutil.which("rc-service"):
+        return "openrc"
+    return "none"
+
+
 def _service_state() -> str:
+    """Service liveness, init-system aware (F3, audit 2026-12-13)."""
     import subprocess
 
+    init = _detect_init_system()
     try:
-        out = subprocess.run(
-            ["systemctl", "is-active", "uaeg"], capture_output=True, text=True, timeout=5
-        )
-        return out.stdout.strip() or "unknown"
-    except Exception:  # noqa: BLE001 - no systemd / not installed
-        return "unavailable (no systemd or not installed as a service)"
+        if init == "systemd":
+            out = subprocess.run(
+                ["systemctl", "is-active", "uaeg"],
+                capture_output=True, text=True, timeout=5,
+            )
+            return out.stdout.strip() or "unknown"
+        if init == "openrc":
+            out = subprocess.run(
+                ["rc-service", "uaeg", "status"],
+                capture_output=True, text=True, timeout=5,
+            )
+            text = (out.stdout + out.stderr).strip()
+            if out.returncode == 0:
+                return "active"
+            if "stopped" in text.lower():
+                return "stopped"
+            return text.splitlines()[0] if text else "unknown"
+        return "unavailable (no systemd/OpenRC on this host)"
+    except Exception:  # noqa: BLE001 - no init system / not installed
+        return "unavailable (init system not reachable)"
 
 
 def _http_get_json(url: str, insecure_tls: bool = True, timeout: float = 4.0) -> dict | None:
@@ -382,17 +411,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"error: {exc}")
         return 2
 
+    from .tlsutil import url_host as _url_host
+
     print(f"UAEG v{__version__}")
     print(f"  service      : {_service_state()}")
     bind = cfg.mcp.bind if cfg.mcp.bind not in ("0.0.0.0", "::") else "127.0.0.1"
     listening = _port_listening(bind, cfg.mcp.port)
+    # A8: bracket IPv6 literals in displayed host:port endpoints.
     print(
-        f"  MCP          : {cfg.mcp.bind}:{cfg.mcp.port} "
+        f"  MCP          : {_url_host(cfg.mcp.bind)}:{cfg.mcp.port} "
         f"({'listening' if listening else 'NOT listening'})"
     )
     dash_listening = _port_listening(cfg.dashboard.bind, cfg.dashboard.port)
     print(
-        f"  dashboard    : {cfg.dashboard.bind}:{cfg.dashboard.port} "
+        f"  dashboard    : {_url_host(cfg.dashboard.bind)}:{cfg.dashboard.port} "
         f"({'listening' if dash_listening else 'NOT listening'})"
     )
     try:
@@ -477,9 +509,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         check("database", False, f"not initialized ({paths.database_path()})")
 
-    # service & listeners
+    # service & listeners (F3: init-system aware - OpenRC hosts report
+    # rc-service status instead of a bogus systemctl failure)
     state = _service_state()
-    check("systemd service", state == "active", state)
+    init = _detect_init_system()
+    service_ok = (
+        state == "active"
+        if init in ("systemd", "openrc")
+        else True  # no service manager: not an error, informational only
+    )
+    if init in ("systemd", "openrc"):
+        check(f"service ({init})", service_ok, state)
+    else:
+        check("service", True, "not managed by systemd/OpenRC on this host")
     # Probe via loopback when the listener is wildcard-bound (a connection
     # test needs a concrete address), but DISPLAY the configured bind so the
     # operator sees the real exposure - 0.0.0.0 means every bearer key
@@ -592,6 +634,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     shell = cfg.exec.shell
     check("exec shell", os.path.exists(shell), shell)
+
+    # Disk space (D4, audit 2026-12-13): a nearly-full data filesystem is
+    # the precondition for database corruption and lost writes.
+    try:
+        free = shutil.disk_usage(paths.data_dir()).free
+        check(
+            "disk space",
+            free >= 200 * 1024 * 1024,
+            f"{free / (1024 * 1024):.0f} MiB free under {paths.data_dir()}",
+        )
+    except OSError as exc:
+        check("disk space", False, f"cannot stat {paths.data_dir()}: {exc}")
 
     if db_ok and cfg.tls.mode == "self-signed":
         print()
@@ -712,6 +766,58 @@ def _coerce(raw: str) -> Any:
 
 
 # ----------------------------------------------------------------------
+# db (backup / verify)
+# ----------------------------------------------------------------------
+def cmd_db(args: argparse.Namespace) -> int:
+    """Database maintenance: consistent online backups (D3).
+
+    `uaeg db backup` writes a transactionally consistent snapshot via the
+    SQLite online backup API - safe while the service is running. The
+    backup contains key verifiers and audit history and is written 0600.
+    `uaeg db check` runs a quick integrity check.
+    """
+    from datetime import datetime, timezone
+
+    action = args.db_action
+    if action == "backup":
+        if not paths.database_path().exists():
+            print(f"error: no database at {paths.database_path()}")
+            return 1
+        if getattr(args, "out", None):
+            dest = args.out
+        else:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            dest = paths.data_dir() / f"uaeg-backup-{stamp}.db"
+        store = _store()
+        try:
+            written = store.backup(dest)
+            # Verify the backup immediately (a corrupt backup is worse than
+            # none: it gives false confidence).
+            verify = store.quick_check_on(written)
+            size = written.stat().st_size
+        finally:
+            store.close()
+        if verify != "ok":
+            print(f"error: backup written but FAILED verification: {verify}")
+            return 1
+        print(f"backup OK: {written} ({size} bytes, integrity verified)")
+        return 0
+    if action == "check":
+        if not paths.database_path().exists():
+            print(f"error: no database at {paths.database_path()}")
+            return 1
+        store = _store()
+        try:
+            result = store.quick_check()
+        finally:
+            store.close()
+        print(f"quick_check: {result}")
+        return 0 if result == "ok" else 1
+    print(f"error: unknown db action: {action}")
+    return 2
+
+
+# ----------------------------------------------------------------------
 # parser
 # ----------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
@@ -778,6 +884,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="service and endpoint status").set_defaults(func=cmd_status)
     sub.add_parser("doctor", help="run full diagnostics").set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("db", help="database maintenance (backup / integrity check)")
+    db_sub = p.add_subparsers(dest="db_action", required=True)
+    pb = db_sub.add_parser("backup", help="write a consistent snapshot (online backup API)")
+    pb.add_argument("--out", help="destination file (default: <data_dir>/uaeg-backup-<ts>.db)")
+    db_sub.add_parser("check", help="run a SQLite quick_check integrity pass")
+    p.set_defaults(func=cmd_db)
 
     def _cmd_version(args: argparse.Namespace) -> int:
         print(f"uaeg {__version__}")

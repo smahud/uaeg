@@ -23,7 +23,11 @@ class Runtime:
     def __init__(self, config: Config, store: Store):
         self.config = config
         self.store = store
-        self.jobs = JobManager(store, shell=config.exec.shell)
+        self.jobs = JobManager(
+            store,
+            shell=config.exec.shell,
+            max_output_bytes=config.exec.max_job_output_bytes,
+        )
         self.sessions = SessionManager(
             store,
             shell=config.exec.shell,
@@ -43,8 +47,10 @@ class Runtime:
     def dashboard_url(self) -> str:
         bind = self.config.dashboard.bind
         host = "127.0.0.1" if bind in ("0.0.0.0", "::", "*") else bind
+        from .tlsutil import url_host
+
         scheme = "https" if self.config.dashboard.tls else "http"
-        return f"{scheme}://{host}:{self.config.dashboard.port}"
+        return f"{scheme}://{url_host(host)}:{self.config.dashboard.port}"
 
     def exec_user(self) -> str:
         import getpass

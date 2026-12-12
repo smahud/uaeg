@@ -23,9 +23,8 @@ import time
 from pathlib import Path
 
 import httpx
-import pytest
 
-from conftest import Server, make_key, write_test_config
+from conftest import make_key, write_test_config
 from test_e2e_smoke import MCP_HEADERS_BASE, McpClient, server  # noqa: F401  (fixture)
 
 

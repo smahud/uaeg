@@ -64,6 +64,42 @@ UAEG on that machine. This is a deliberate MVP trade-off, not an oversight
 - Watch certificate expiry — `uaeg doctor` reports subject, SAN, and expiry. Certbot
   standalone renewals need port 80 free, like issuance.
 
+### Self-signed certificate lifecycle (2026-12-13 hardening)
+
+Since the 2026-12-13 audit, BOTH the installer and the runtime provision self-signed
+certificates through one shared module (`uaeg.tlsutil`) — previously two diverging
+openssl invocations could produce a certificate with an invalid SAN (or, worse, no SAN
+at all). The lifecycle contract is:
+
+- **One correctly typed SAN per host**: hostnames get `DNS:`, IPv4/IPv6 literals get
+  `IP:`. A certificate without a SAN is never generated — generation failure is an
+  error, not a degraded fallback.
+- **Reuse only when provably valid**: an existing pair is reused only when it parses,
+  the key matches the certificate, a SAN still covers the configured `public_host`, and
+  it does not expire within 30 days. The startup log then prints
+  `self-signed certificate reused ... (fingerprint sha256:...)`.
+- **Loud rotation**: if the host changed or the certificate is near expiry, the pair is
+  regenerated at the next start and the log warns that the fingerprint changed — clients
+  that pinned the old fingerprint must re-import the new one. UAEG never silently
+  replaces a certificate.
+- **Atomicity**: generation writes to temporary files and renames into place, so a
+  crash cannot leave a certificate without its key.
+
+## Request-level hardening (2026-12-13)
+
+- **Duplicate `Authorization` headers are rejected** with `400` on `/mcp`. Different
+  HTTP stacks disagree about which of two headers wins — UAEG refuses the ambiguity
+  (request-smuggling hardening) instead of silently picking one.
+- **Authentication fails closed on database errors**: if the key store cannot be read
+  during authentication the request is denied (`401`) — never a crash, never a bypass.
+- **MCP request bodies are capped** (8 MiB) centrally on the MCP listener — declared
+  `Content-Length` and streamed/chunked bodies alike — BEFORE authentication, and every
+  dashboard endpoint (including `POST /api/keys/{id}/permissions`, which previously
+  bypassed the cap) enforces the shared 1 MiB body reader.
+- **`UAEG_DEV_INSECURE_HTTP=1` is loopback-only**: the service refuses to start when the
+  escape hatch is set and either listener is bound to a non-loopback address — plain
+  HTTP must never carry bearer tokens or dashboard cookies off the machine.
+
 ## Operational hardening
 
 - **Dedicated VPS.** Never install UAEG on a machine with data or access you cannot afford
@@ -80,6 +116,11 @@ UAEG on that machine. This is a deliberate MVP trade-off, not an oversight
   longer be silently ignored or silently disable the allowlist.
 - **Separate keys per agent** and revoke anything unused or suspicious.
 - **Keep TLS valid** and renewal working.
+- **Back up the database**: `sudo uaeg db backup` writes a verified, transactionally
+  consistent snapshot (safe while the service runs) under `/var/lib/uaeg/`.
+- **Watch disk space**: `uaeg doctor` checks free space under the data directory and the
+  service logs a `LOW DISK` warning below 256 MiB free — a full disk is the precondition
+  for database corruption.
 - **Review the audit log** (dashboard Logs tab) for commands you did not expect.
 
 ## The documented limitation (FR-020)

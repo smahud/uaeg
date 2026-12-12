@@ -117,8 +117,17 @@ mismatch, or expired certificate. `uaeg doctor` prints subject, SAN, and expiry 
   at the VPS and use certbot.
 - **Hostname mismatch:** the URL host must match the certificate's name. If you reach the
   server by IP, the cert must cover that IP; if by domain, the domain must be in the SAN.
+  **Self-signed and changed the host?** Since the 2026-12-13 hardening, the runtime
+  validates the self-signed pair at every start: when the configured `public_host` no
+  longer matches the certificate's SAN (or it expires within 30 days), the pair is
+  ROTATED automatically at startup with a loud log warning (`self-signed certificate
+  ROTATED ... fingerprint ... -> ...`). Clients that pinned the previous fingerprint must
+  re-import the new one — the current fingerprint is printed on every start and by
+  `uaeg doctor`.
 - **Expired certificate:** certbot standalone needs port 80 free during renewal; if renewal
-  failed, reissue. Confirm with `uaeg doctor` (expiry) afterwards.
+  failed, reissue. Confirm with `uaeg doctor` (expiry) afterwards. For manual/certbot
+  certificates the service logs an expiry warning at startup within the last 30 days;
+  self-signed pairs rotate themselves.
 - **Clock skew:** if the VPS clock is wrong, a valid certificate can appear expired or not
   yet valid. Check `timedatectl`.
 
@@ -233,15 +242,23 @@ Note `mcp.port` and `dashboard.port` must differ; startup validation enforces th
 du -sh /var/lib/uaeg/jobs/* | sort -h | tail
 ```
 
-Background jobs write full stdout/stderr to files under `/var/lib/uaeg/jobs/<job_id>/`;
-chatty or runaway jobs can grow them without bound.
+Background jobs write stdout/stderr to files under `/var/lib/uaeg/jobs/<job_id>/`.
+Since the 2026-12-13 hardening this is bounded on two levels:
+
+- **Per-stream cap:** each job's `stdout`/`stderr` stops growing at
+  `exec.max_job_output_bytes` (default 64 MiB). The job keeps running — the shim drains
+  the surplus (so the command never blocks) and records it in `<stream>.truncated`;
+  `job_output` then reports `"truncated_on_disk": true`.
+- **Startup retention:** finished job directories older than 14 days (or beyond the
+  newest 400) are pruned on each service start; running jobs are never touched.
 
 **Fix:** cancel runaway jobs (`uaeg jobs cancel <JOB_ID>` or the dashboard Sessions tab) —
 both terminate the job's process group (SIGTERM, then SIGKILL).
 For completed jobs whose output you no longer need, remove the job directory — job metadata
 remains in the database, but `job_output` will no longer serve output for it. Going
 forward, redirect verbose output to compressed files inside the command itself
-(`./configure > build.log 2>&1`) and read them selectively.
+(`./configure > build.log 2>&1`) and read them selectively, or lower
+`exec.max_job_output_bytes` (`uaeg config set exec.max_job_output_bytes 8388608`).
 
 ### 11. The agent stopped or damaged UAEG
 
@@ -261,7 +278,26 @@ against your intent.
 `PRAGMA quick_check` and reports `database ... INTEGRITY CHECK FAILED`. A database written
 by a NEWER UAEG schema version is refused with an "upgrade UAEG first" error.
 
-**Fix (recovery):**
+**Prevention:** take verified snapshots at any time — the SQLite online backup API makes
+this consistent even while the service is running:
+
+```bash
+sudo uaeg db backup                      # -> /var/lib/uaeg/uaeg-backup-<ts>.db (0600, integrity-verified)
+sudo uaeg db backup --out /root/pre-upgrade.db
+```
+
+**Fix (recovery from a backup):**
+
+```bash
+sudo systemctl stop uaeg
+sudo uaeg db check                      # verify the snapshot first: quick_check: ok
+cp /var/lib/uaeg/uaeg.db /var/lib/uaeg/uaeg.db.broken-$(date +%Y%m%d)   # keep evidence
+cp <backup>.db /var/lib/uaeg/uaeg.db
+sudo systemctl start uaeg
+uaeg status                             # keys/jobs are back
+```
+
+**Fix (no backup — last resort):**
 
 ```bash
 sudo systemctl stop uaeg

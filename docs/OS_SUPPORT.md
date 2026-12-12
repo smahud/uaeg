@@ -83,8 +83,14 @@ never rebuilt during upgrades.
 | Logs | journald (`journalctl -u uaeg`) | `/var/log/uaeg.log` |
 
 `install.sh --start|--stop|--restart|--status` uses whichever init system is
-detected automatically. The OpenRC unit is supervised by `supervise-daemon`
-(equivalent to `Restart=on-failure` under systemd) and writes its log to
+detected automatically, and so do `uaeg status` / `uaeg doctor` (init-system
+detection: `/run/systemd/system` present → systemd, `rc-service` present →
+OpenRC — 2026-12-13 hardening; previously the CLI always called `systemctl`, so
+Alpine hosts reported a bogus failure). The OpenRC unit is supervised by
+`supervise-daemon` (equivalent to `Restart=on-failure` under systemd — the
+`supervisor="supervise-daemon"` line is REQUIRED for the unit's
+`--env UAEG_CONFIG=... --env UAEG_DATA_DIR=...` arguments and log redirection to
+be honored at all; fixed 2026-12-13) and writes its log to
 `/var/log/uaeg.log` (add logrotate to taste).
 
 Hosts with **no** supported init system (containers, minimal chroots) fall

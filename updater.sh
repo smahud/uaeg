@@ -260,6 +260,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# P3 (audit 2026-12-13, F-13): the updater accepted --service-name but the
+# installer it invokes always manages 'uaeg' - a custom name made the
+# post-upgrade svc_active check fail and roll back a healthy upgrade.
+# Refuse the unsupported combination up front instead of failing late.
+if [[ "$SERVICE_NAME" != "uaeg" && $NO_SERVICE -eq 0 ]]; then
+  die "--service-name '$SERVICE_NAME' is not supported for upgrades: the installer only manages the 'uaeg' unit (use --no-service and manage the unit yourself for custom names)"
+fi
+
 # ----------------------------------------------------------------------
 # Root check (must run as root: reads 0600 config, writes /var/backups)
 # ----------------------------------------------------------------------
@@ -623,6 +631,7 @@ restore_backup() {  # $1 = backup dir; restores data + config (+ app if present)
 
   say "restoring the pre-upgrade state from: $b"
   svc_stop
+  local data_ok=0 config_ok=0
 
   if [[ -d "$b/app" ]]; then
     if restore_item "$b/app" "$INSTALL_DIR"; then
@@ -636,21 +645,49 @@ restore_backup() {  # $1 = backup dir; restores data + config (+ app if present)
 
   if [[ -d "$b/data" ]]; then
     if restore_item "$b/data" "$DATA_DIR"; then
+      data_ok=1
       say "data restored ($DATA_DIR - keys, TLS material, password)"
     else
       warn "could not restore data from $b/data - recover from the
 restore-aside copy if one was left behind, or from $b/data (do NOT start
 the service until the data dir is complete)"
     fi
+  else
+    # No data backup was stored (empty data dir at upgrade time): nothing
+    # to restore is fine - an empty data dir is the valid pre-state.
+    data_ok=1
   fi
 
   if [[ -d "$b/config" ]]; then
     mkdir -p "$CONFIG_DIR"
-    cp -a "$b/config/." "$CONFIG_DIR/" && say "configuration restored" \
-      || warn "could not restore the configuration from $b/config"
+    if cp -a "$b/config/." "$CONFIG_DIR/"; then
+      config_ok=1
+      say "configuration restored"
+    else
+      warn "could not restore the configuration from $b/config"
+    fi
+  else
+    config_ok=1
   fi
 
-  svc_restart
+  # P2 (audit 2026-12-13, F-06): NEVER restart the service when the data
+  # restore failed - the old app would come up against a missing/partial
+  # data dir and (CREATE TABLE IF NOT EXISTS) overwrite recovery evidence
+  # with a fresh empty database. The warning above already told the
+  # operator not to start the service; now the code agrees with it.
+  if [[ $data_ok -eq 1 ]]; then
+    svc_restart
+    if [[ $config_ok -eq 0 ]]; then
+      warn "the service was restarted but the CONFIGURATION could not be"
+      warn "restored - fix $CONFIG_DIR manually (backup: $b/config)"
+    fi
+  else
+    die "rollback incomplete: the DATA directory could not be restored.
+The service was left STOPPED so no fresh empty database is created.
+Recover manually from: $b/data (or the .restore-aside copy), then run:
+  svc_restart (for your init system)
+Recovery docs: docs/TROUBLESHOOTING.md"
+  fi
 }
 
 prune_backups() {  # keep the newest $KEEP_BACKUPS upgrade dirs (always >= 1:
@@ -942,6 +979,80 @@ Available tags: git ls-remote --tags $REPO_URL" "$tolerance"
     || die "install.sh not found in the source; use --installer PATH"
 }
 
+verify_staged_assets() {
+  # P2 (audit 2026-12-13, F-02): the Ed25519-signed release manifest pins
+  # the sha256 of install.sh and upgrade.sh. Verify the STAGED source
+  # (the files that will run as root) against those pins before anything
+  # is executed. The pin only applies when the manifest describes the
+  # TARGET release: the upgrade cache also holds the manifest of the
+  # PREVIOUS upgrade, which naturally does not pin the new files.
+  local manifest="$UPDATER_MANIFEST"
+  if [[ -z "$manifest" || ! -f "$manifest" ]]; then
+    manifest="$UPGRADE_CACHE_DIR/last-manifest.json"
+  fi
+  if [[ -z "$manifest" || ! -f "$manifest" ]]; then
+    say "source verification: no signed release manifest available for $TARGET_REF"
+    say "(expected for --source, main-branch and testing flows) - pin not checked"
+    return 0
+  fi
+  if [[ -n "$OPT_SOURCE" ]]; then
+    say "source verification: --source is operator-local code - manifest pin skipped"
+    return 0
+  fi
+  python3 - "$manifest" "$SOURCE_DIR" "$TARGET_VERSION" <<'PY' || die "source verification FAILED
+The staged $TARGET_REF source does NOT match the signed release manifest.
+The git tag may have been moved, the remote is not the official repository,
+or the manifest belongs to a different release. NOTHING was changed."
+import hashlib, json, sys
+from pathlib import Path
+
+manifest_path, source_dir, target_version = (
+    Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+)
+try:
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+except (OSError, ValueError) as exc:
+    print(f"VERIFY_ERROR: cannot read manifest {manifest_path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+# The pin only proves anything when the manifest describes THIS release.
+if str(data.get("version", "")) != target_version:
+    print(
+        f"source verification: manifest is for v{data.get('version')}, "
+        f"target is v{target_version} - pin does not apply, skipped"
+    )
+    sys.exit(0)
+
+assets = data.get("assets") or {}
+problems = []
+for name in ("install.sh", "upgrade.sh"):
+    pinned = assets.get(name) or {}
+    want_sha = (pinned.get("sha256") or "").lower()
+    staged = source_dir / name
+    if not want_sha:
+        # The manifest does not pin this file: nothing to verify (older
+        # manifests pin only the updater itself).
+        print(f"  (manifest has no sha256 pin for {name} - skipped)")
+        continue
+    if not staged.is_file():
+        problems.append(f"{name} missing from the staged source")
+        continue
+    got = hashlib.sha256(staged.read_bytes()).hexdigest()
+    if got != want_sha:
+        problems.append(
+            f"{name}: staged sha256 {got[:16]}... != manifest pin {want_sha[:16]}..."
+        )
+    else:
+        print(f"  ok  {name} matches the signed manifest ({got[:16]}...)")
+
+if problems:
+    for p in problems:
+        print(f"VERIFY_FAIL: {p}", file=sys.stderr)
+    sys.exit(1)
+print("source verification: staged install.sh/upgrade.sh match the signed release manifest")
+PY
+}
+
 # ----------------------------------------------------------------------
 # Post-upgrade verification (contract U-4)
 # ----------------------------------------------------------------------
@@ -1019,12 +1130,24 @@ verify_upgrade() {  # $1 = before-state.json ; returns 0 when everything passes
   # 3) login page still enforced when a password is configured (soft check)
   if [[ "$(state_field "$after" "s['password_configured']")" == "True" ]]; then
     local scheme="http"; [[ "$dash_tls" == "True" ]] && scheme="https"
+    # P2 (audit 2026-12-13, F-03): probe the dashboard's EFFECTIVE bind,
+    # not a hardcoded 127.0.0.1 - a --dashboard-bind <lan-ip> installation
+    # has no listener on loopback, so every upgrade "failed" this check
+    # and was auto-rolled-back. Maps the wildcard binds to loopback and
+    # brackets IPv6 literals like the installer's own probe does.
+    local dash_bind
+    dash_bind="$(state_field "$after" "s['effective']['dash_bind']")"
+    case "$dash_bind" in
+      ""|0.0.0.0) dash_bind="127.0.0.1" ;;
+      "::")        dash_bind="[::1]" ;;
+      *:*)         dash_bind="[${dash_bind}]" ;;   # IPv6 literal
+    esac
     local code
-    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "$scheme://127.0.0.1:${dash_port}/" 2>/dev/null || echo 000)"
+    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "$scheme://${dash_bind}:${dash_port}/" 2>/dev/null || echo 000)"
     if [[ "$code" == "200" || "$code" == "302" ]]; then
-      say "verification: the dashboard page answers ($code)"
+      say "verification: the dashboard page answers ($code, ${scheme}://${dash_bind}:${dash_port})"
     else
-      warn "verification: the dashboard page answers $code (expected 200/302)"
+      warn "verification: the dashboard page answers $code on ${scheme}://${dash_bind}:${dash_port} (expected 200/302)"
       return 1
     fi
   fi
@@ -1046,8 +1169,15 @@ def check(name, cond, detail=""):
 
 b_keys = {(k["key_id"], k["status"]) for k in before.get("keys") or []}
 a_keys = {(k["key_id"], k["status"]) for k in after.get("keys") or []}
-check("agent keys identical (key_id + status)", b_keys == a_keys,
+# P3 (audit 2026-12-13, F-09): strict equality rolled back healthy upgrades
+# whenever a key was created in the backup->stop window. What must NEVER
+# happen is a key DISAPPEARING or changing status across the upgrade;
+# additions are legitimate operator activity and only warn.
+check("no agent key lost or altered",
+      b_keys <= a_keys,
       f"before={sorted(b_keys)} after={sorted(a_keys)}")
+if a_keys - b_keys:
+    print(f"  note  {len(a_keys - b_keys)} key(s) created during the upgrade window (allowed)")
 
 check("database integrity (quick_check)", after.get("quick_check") == "ok",
       f"result={after.get('quick_check')!r}")
@@ -1431,6 +1561,15 @@ then re-run upgrade.sh. The dashboard password is independent of the MCP agent k
   fi
 
   materialize_source required
+
+  # P2 (audit 2026-12-13, F-02): close the supply-chain loop. The signed
+  # manifest pins the sha256 of install.sh and upgrade.sh, but the updater
+  # then executed whatever the git tag staged WITHOUT comparing it to the
+  # manifest - the authenticity of the code installed as root rested solely
+  # on TLS to the git remote (and resolve_repo_url even prefers the
+  # operator clone's origin, which may be a fork). Verify the staged files
+  # against the signed manifest before anything is executed.
+  verify_staged_assets
 
   # ---- version guards ---------------------------------------------------
   if ver_gt "$CUR_VERSION" "$TARGET_VERSION" && [[ $ALLOW_DOWNGRADE -eq 0 ]]; then

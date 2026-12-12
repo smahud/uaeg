@@ -66,6 +66,12 @@ class ExecConfig:
     max_output_bytes: int = 1_048_576  # per stream, sync shell_exec
     max_sessions: int = 16
     pty_buffer_bytes: int = 262_144  # bounded in-memory PTY ring buffer
+    #: Per-stream on-disk cap for BACKGROUND job output (C4, audit
+    #: 2026-12-13). The job shim stops appending (and records truncation)
+    #: once a stream exceeds this, so `yes > /dev/null` as a background job
+    #: can no longer fill the disk. Backward compatible: older configs
+    #: without the field get the default.
+    max_job_output_bytes: int = 67_108_864  # 64 MiB per stream
     restricted_paths: list[str] = field(default_factory=list)
 
 
@@ -222,6 +228,10 @@ class Config:
             raise ConfigError("exec.max_sessions must be at least 1")
         if self.exec.pty_buffer_bytes < 4096:
             raise ConfigError("exec.pty_buffer_bytes must be at least 4096")
+        if self.exec.max_job_output_bytes < 1024 * 1024:
+            raise ConfigError(
+                "exec.max_job_output_bytes must be at least 1048576 (1 MiB)"
+            )
         # C8 (audit 2026-12-12): a missing exec.shell is the first breakage
         # on distributions without bash (Alpine ships BusyBox ash; /bin/bash
         # only exists after `apk add bash`). Warn loudly at validation time
@@ -273,10 +283,13 @@ class Config:
     def mcp_url(self) -> str:
         # Plain HTTP ONLY behind the explicit development escape hatch; the
         # advertised URL must match what the listener actually serves.
+        # IPv6 literals are bracketed (A8): https://[2001:db8::1]:3902/mcp.
+        from .tlsutil import url_host
+
         scheme = (
             "http" if os.environ.get("UAEG_DEV_INSECURE_HTTP") == "1" else "https"
         )
-        return f"{scheme}://{self.public_host}:{self.mcp.port}/mcp"
+        return f"{scheme}://{url_host(self.public_host)}:{self.mcp.port}/mcp"
 
     def with_updates(self, **changes: Any) -> "Config":
         return replace(self, **changes)

@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import pytest
@@ -192,7 +192,6 @@ def test_probe_contract_detects_stale_shadow_via_origin_check():
     the staged source, the probe must refuse. Simulated by checking a
     path outside the staged tree is not accepted by the probe's
     is_relative_to test."""
-    from pathlib import PurePath
 
     staged = Path("/tmp/uaeg-preflight.XXXX/src").resolve()
     stale_site_packages = Path(

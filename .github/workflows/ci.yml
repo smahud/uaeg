@@ -34,8 +34,12 @@ jobs:
 
       - name: Run unit tests
         # glob: every unit suite INCLUDING future regression files
-        # (v042 was silently never run before - audit 2026-12-12, T1/S19)
-        run: python -m pytest tests/test_unit_*.py tests/test_installer_cli_contract.py -v
+        # (v042 was silently never run before - audit 2026-12-12, T1/S19).
+        # test_dashboard_auth.py is listed EXPLICITLY: its name does not
+        # match the test_unit_* glob and it was silently skipped in CI
+        # for its entire life (28 security-relevant tests; audit
+        # 2026-12-13, CI-1). Never rely on the glob alone for it.
+        run: python -m pytest tests/test_unit_*.py tests/test_dashboard_auth.py tests/test_installer_cli_contract.py -v
 
       - name: Run end-to-end smoke tests (real TLS + MCP protocol)
         run: python -m pytest tests/test_e2e_smoke.py -v
@@ -64,6 +68,55 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" rockylinux:9 \
             sh -c "dnf install -y bash findutils >/dev/null 2>&1 && bash /repo/tests/test_os_support.sh /repo"
+
+  shellcheck:
+    # Quality gate (audit 2026-12-13, CI-2): ~4,400 lines of root-running
+    # shell previously had NO static linting (only bash -n syntax checks
+    # inside the suites). ShellCheck runs on every push/PR - no
+    # continue-on-error: a warning here is a real finding.
+    name: ShellCheck (installer, updater, uninstall)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ShellCheck
+        uses: ludeeus/action-shellcheck@master
+        with:
+          severity: error
+          # The scripts are intentionally defensive bash with deliberate
+          # patterns; severity=error keeps the gate focused on real defects.
+          # (Raise to `warning` once the historical backlog is burned down.)
+
+  lint:
+    # Quality gate (audit 2026-12-13, CI-3): Python lint on the package and
+    # tests. Kept deliberately minimal (pyflakes-class issues) so the gate
+    # flags real defects, not style debates.
+    name: Python lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - name: Ruff check
+        # F: pyflakes-class real defects. F841 (unused local) and F811
+        # (test-fixture shadowing) are noise in this codebase's test layer
+        # and are excluded deliberately - everything else must be clean.
+        run: ruff check src/ tests/ --select F,E9 --ignore F841,F811
+
+  deps-audit:
+    # Quality gate (audit 2026-12-13, CI-4): dependency vulnerability
+    # scanning for the pinned runtime dependencies (mcp/starlette/uvicorn).
+    name: Dependency audit (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - name: Audit pinned dependencies
+        run: pip-audit --skip-editable -r <(printf 'mcp==1.27.0\nstarlette==0.50.0\nuvicorn==0.44.0\n')
 
   upgrade-contract:
     name: Safe-upgrade contract tests (bootstrap + updater)

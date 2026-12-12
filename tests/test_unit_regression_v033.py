@@ -283,7 +283,6 @@ def test_read_since_negative_limit_is_noop():
 def test_job_wait_timeout_is_clamped_by_tool():
     # The MCP tool clamps timeout_seconds to [0, 600]; a non-numeric value
     # falls back to the default rather than raising.
-    from uaeg.mcp_tools import register_tools
 
     # We can't call the tool without a full MCP context; pin the clamp logic
     # by reproducing it here against the same bounds.
@@ -409,7 +408,6 @@ def test_rotation_failure_keeps_old_key_active():
 # F-5 — /api/whoami must not 500 in legacy (no-password) mode.
 # ======================================================================
 def test_whoami_legacy_mode_returns_payload():
-    import json as _json
 
     from starlette.testclient import TestClient
 

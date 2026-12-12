@@ -54,3 +54,16 @@ uaeg = ["py.typed"]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff.lint]
+# Pyflakes-class real defects only (matches .github/workflows/ci.yml):
+# F841 (unused local) and F811 (test-fixture shadowing) are deliberate
+# patterns in this codebase's test layer and are excluded.
+select = ["F", "E9"]
+ignore = ["F841", "F811"]
+
+[tool.ruff.lint.per-file-ignores]
+# The e2e suites import the `server` fixture (fixture registration via
+# import); their async test parameters then shadow it by name.
+"tests/test_e2e_*.py" = ["F811"]
+"src/uaeg/server.py" = ["F811"]

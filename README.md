@@ -11,7 +11,13 @@ native capabilities of the server, up to and including root.
 **Current release: v1.0.0** (tag `v1.0.0`); **main is preparing v1.1.0** — multi-OS
 support (Debian/RHEL/Alpine families), init-system abstraction (systemd +
 OpenRC), and the 2026-12-12 audit fixes ([docs/OS_SUPPORT.md](docs/OS_SUPPORT.md),
-[audit report](report/OS_SUPPORT_AUDIT_2026-12-12.md)). The repository carries its own audit trail
+[audit report](report/OS_SUPPORT_AUDIT_2026-12-12.md)) — and the 2026-12-13
+comprehensive hardening program ([final audit](report/COMPREHENSIVE_FINAL_AUDIT.md)):
+a single-source TLS module with typed SANs and validated reuse/rotation, loopback-only
+development HTTP, duplicate-Authorization rejection, capped request bodies on both
+listeners, PID-identity verification for background jobs, bounded job output and
+retention, PTY orphan cleanup, init-aware CLI, verified online database backups, and
+CI release gates (ShellCheck / ruff / pip-audit). The repository carries its own audit trail
 — release decisions, security findings, and test evidence — under [report/](report/).
 
 > **SECURITY WARNING — READ THIS BEFORE INSTALLING**
