@@ -472,7 +472,9 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
             return _err("client disconnected", 400)
         except (ValueError, json.JSONDecodeError):
             return _err("invalid JSON body")
-        name = str(body.get("name") or "").strip() or "Unnamed agent"
+        # Same default as `uaeg generate` without --name: the server hostname
+        # (falling back to the static label when it cannot be resolved).
+        name = str(body.get("name") or "").strip() or security.default_agent_name()
         mode = str(body.get("permission_mode") or "all")
         if mode not in PERMISSION_MODES:
             return _err(f"permission_mode must be one of {PERMISSION_MODES}")

@@ -4,7 +4,8 @@ Subcommands:
     uaeg serve                       run the server in the foreground
     uaeg init                        write a default configuration file
     uaeg pass                        set or change the dashboard login password
-    uaeg generate [--name N]         create an agent key (secret shown once)
+    uaeg generate [--name N]         create an agent key (secret shown once;
+                                      without --name the server hostname is used)
     uaeg keys list|revoke|rotate     key administration
     uaeg jobs list|status|output|cancel
     uaeg sessions list|kill
@@ -155,7 +156,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 def cmd_generate(args: argparse.Namespace) -> int:
     store = _store()
-    material = security.new_key(args.name)
+    name = (args.name or "").strip() or security.default_agent_name()
+    material = security.new_key(name)
     store.create_key(
         key_id=material.key_id,
         name=material.name,
@@ -734,7 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
     ).set_defaults(func=cmd_pass)
 
     p = sub.add_parser("generate", help="generate a new agent API key")
-    p.add_argument("--name", default="Unnamed agent", help="display name for the key")
+    p.add_argument("--name", help="display name for the key (default: this server's hostname)")
     p.add_argument("--permissions", choices=PERMISSION_MODES, default="all",
                    help="permission mode (default: all)")
     p.set_defaults(func=cmd_generate)

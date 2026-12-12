@@ -1918,7 +1918,8 @@ case "$EFFECTIVE_DASH_BIND" in
     echo "       sudo ufw allow ${EFFECTIVE_DASH_PORT}/tcp   # if a firewall is active" ;;
 esac
 echo "  1. Create an agent key:"
-echo "       uaeg generate --name \"Claude\""
+echo "       uaeg generate                     # name defaults to this server's hostname"
+echo "       uaeg generate --name \"Claude\"      # or set an explicit name"
 echo "  2. Configure your hosted agent's MCP connector:"
 echo "       URL:                  https://${EFFECTIVE_HOST}:${EFFECTIVE_MCP_PORT}/mcp"
 echo "       Authentication:       Bearer token (the generated uaeg_... secret)"

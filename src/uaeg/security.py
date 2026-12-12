@@ -20,10 +20,15 @@ are written to the audit log, job/session metadata or the service journal.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import secrets
+import socket
 
 SECRET_PREFIX = "uaeg_"
+
+#: Static display name used only when the hostname cannot be resolved.
+FALLBACK_AGENT_NAME = "Unnamed agent"
 
 
 class KeyPair:
@@ -69,6 +74,33 @@ def new_key(name: str) -> KeyPair:
         prefix=secret_prefix(secret),
         verifier=verifier(secret),
     )
+
+
+def default_agent_name() -> str:
+    """Display name used by ``uaeg generate`` when ``--name`` is omitted.
+
+    Resolves the machine's hostname so each key is identifiable per host at
+    a glance in ``uaeg keys list`` and the audit log. Resolution order:
+
+    1. ``socket.gethostname()`` — portable, also works on Windows;
+    2. ``os.uname().nodename`` — POSIX fallback;
+    3. the static ``FALLBACK_AGENT_NAME`` ("Unnamed agent") if both are
+       unavailable or blank.
+
+    The result is stripped of surrounding whitespace; it is a non-secret
+    display label only and never participates in authentication.
+    """
+    name = ""
+    try:
+        name = (socket.gethostname() or "").strip()
+    except OSError:
+        name = ""
+    if not name:
+        try:  # POSIX only - os.uname() does not exist on Windows
+            name = (os.uname().nodename or "").strip()
+        except (AttributeError, OSError):
+            name = ""
+    return name or FALLBACK_AGENT_NAME
 
 
 def constant_time_equals(a: str, b: str) -> bool:

@@ -49,6 +49,10 @@ Facts worth knowing:
   traceability and per-agent revocation.
 - Lost a secret? Rotate the key (`uaeg keys rotate <KEY_ID>`) or revoke and generate a new
   one.
+- `--name` is optional: without it (or with a blank value) the key is named after the server
+  hostname — on a host named `web-prod-01` the key is created as `web-prod-01` — so keys stay
+  identifiable per machine. Only if the hostname cannot be resolved does the static label
+  `Unnamed agent` appear. The dashboard's create-key form applies the same default.
 
 ## CLI reference
 
@@ -105,7 +109,9 @@ uaeg generate --name "Claude"
 uaeg generate --name "ci-agent" --permissions restricted
 ```
 
-Creates a key and prints the full secret exactly once (see above).
+Creates a key and prints the full secret exactly once (see above). `--name` is optional —
+without it the key is named after the server hostname (the static label `Unnamed agent` is
+used only if the hostname cannot be resolved).
 
 ### `uaeg keys list`
 

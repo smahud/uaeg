@@ -99,7 +99,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 git clone https://github.com/smahud/uaeg.git
 cd uaeg
 sudo ./install.sh --domain gw.example.com   # see docs/INSTALL.md for all options
-sudo uaeg generate --name "my-agent"         # prints the full secret exactly once
+sudo uaeg generate                           # key name defaults to the server hostname
+sudo uaeg generate --name "my-agent"         # or an explicit name; secret printed once
 ```
 
 Configure the hosted agent with:
