@@ -149,10 +149,8 @@ documented live evidence in `report/`).
   SHA-pinned (40-hex enforced by script); REQUIRED_JOBS ↔ ci.yml job-name
   lockstep enforced by a unit test; the release-gate negative matrix is
   unit-tested with fabricated payloads.
-- Runs on the exact pushed SHA: **verified after push — see the CI
-  verification appendix appended below.** The release gate itself will
-  only pass for commits whose complete CI matrix is green on that exact
-  SHA.
+- Runs on the exact pushed SHA: **VERIFIED — see the CI verification
+  appendix below.**
 
 ## 9. Remaining risks
 
@@ -208,3 +206,47 @@ documentation synchronized with the implementation. The decision withholds
 the final PRODUCTION READY verdict precisely because the items in section
 12 cannot be honestly claimed from here — and this program does not
 manufacture evidence.
+
+---
+
+## Appendix A — CI verification on the pushed commit (authoritative evidence)
+
+Program final commit: `46e30fea513097f03e8fd16c807b016511b35e8f` on `main`
+(push `8260b55..46e30fe`, four logically grouped commits: core application,
+installer preflight, supply-chain/gate, documentation + reports).
+
+Remote CI run on this EXACT SHA: **run 49038467704 — completed, success,
+12/12 jobs green**:
+
+| Job | Result |
+|---|---|
+| Test (Python 3.11) | success |
+| Test (Python 3.12) | success |
+| Test (Python 3.13) | success |
+| OS support tests (detection + package mapping) — incl. digest-pinned Alpine 3.20 + RockyLinux 9 containers | success |
+| ShellCheck (installer, updater, uninstall) | success |
+| Python lint (ruff) | success |
+| Dependency audit (pip-audit, pyproject-derived) | success |
+| Secret scanning (gitleaks) | success |
+| SBOM generation (CycloneDX) | success |
+| Pre-commit (hygiene + ruff + bash -n) | success |
+| Safe-upgrade contract tests (bootstrap + updater) | success |
+| Install script smoke (no-service mode) | success |
+
+The strict release gate was executed against this exact SHA with real
+GitHub API data:
+
+```
+release gate: release gate passed: 12/12 required jobs successful on
+46e30fea5130 (authoritative run 49038467704)   [exit 0]
+```
+
+This also constitutes a LIVE verification of the new
+authoritative-latest-run gate logic against production API payloads.
+
+The decision in section 13 stands: **CONDITIONALLY READY** — with the
+12/12-green CI evidence above recorded, the remaining conditions are
+exactly the outstanding external validations of section 12 (external
+penetration test, long-duration soak, real-VPS acceptance of this tree),
+plus operator approval for tagging/publishing a release (which the release
+gate above would authorize on this SHA once approved).
