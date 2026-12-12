@@ -109,6 +109,11 @@ def installer(base) -> Path:
         ["sed",
          "-e", r"s|^if \[\[ \$EUID -ne 0 \]\]; then|if false; then|",
          "-e", r's|^  die "this installer must run as root.*|  :|',
+         # v1.1.0: package access goes through the pkg_refresh/pkg_install
+         # wrappers; neutralize those (legacy apt-get line rules kept for
+         # pre-v1.1.0 trees - they match nothing on the new format).
+         "-e", r"/^pkg_refresh()/,/^}/c\pkg_refresh() { :; }",
+         "-e", r"/^pkg_install()/,/^}/c\pkg_install() { :; }",
          "-e", r"s|^apt-get update -qq$|:|",
          "-e", r"s|^apt-get install -y -qq python3 python3-venv openssl curl >/dev/null$|:|",
          "-e", rf's|^ln -sf "\$VENV_DIR/bin/uaeg" /usr/local/bin/uaeg$|ln -sf "$VENV_DIR/bin/uaeg" "{base}/bin/uaeg"|',

@@ -93,8 +93,11 @@ t "ver_gt: portable semver comparator (S8)"
 ) && ok "ver_gt handles all ordering cases (incl. prerelease < release)" \
   || no "ver_gt ordering is wrong"
 
-# the same comparator must exist in updater.sh (same interface)
-if cmp -s "$WORK/vergt.sh" "$WORK/vergt-upd.sh"; then
+# the same comparator must exist in updater.sh (same interface).
+# sha256 compare (NOT cmp): minimal containers like rockylinux:9 do not
+# ship diffutils - the suite itself must stay dependency-free.
+if [[ "$(sha256sum "$WORK/vergt.sh" | awk '{print $1}')" \
+      == "$(sha256sum "$WORK/vergt-upd.sh" | awk '{print $1}')" ]]; then
   ok "install.sh and updater.sh share the identical comparator"
 else
   no "comparator drift between install.sh and updater.sh"
@@ -244,18 +247,27 @@ done
 t "python interpreter selection (>= 3.11) - only when python3 exists"
 # ----------------------------------------------------------------------
 if command -v python3 >/dev/null 2>&1; then
-  got="$(bash -c '
-    set -u; . "$1"
+  # say/die shims: the extracted block calls the installer helpers
+  select_out="$(bash -c '
+    set -u
+    say()  { printf "==> %s\n" "$*"; }
+    die()  { printf "ERROR: %s\n" "$1" >&2; exit 1; }
+    . "$1"
     OS_FAMILY="debian"
-    select_python3
-    printf "%s" "$PYTHON_BIN"
-  ' _ "$WORK/os-detect.sh")"
-  if [[ -n "$got" ]]; then
-    ok "select_python3 picked an interpreter: $got"
-    ver="$("$got" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-    ok "selected interpreter version: $ver"
+    if select_python3; then printf "BIN:%s" "$PYTHON_BIN"; fi
+  ' _ "$WORK/os-detect.sh" 2>&1)"
+  if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    case "$select_out" in
+      BIN:/*) ok "select_python3 picked an interpreter: ${select_out#BIN:}" ;;
+      *)      no "select_python3 returned nothing on a >= 3.11 host: $select_out" ;;
+    esac
   else
-    no "select_python3 returned an empty PYTHON_BIN"
+    # python3 is OLDER than 3.11 (e.g. rockylinux:9 default is 3.9):
+    # select_python3 must refuse with the actionable per-family message.
+    case "$select_out" in
+      *"Python >= 3.11 is required"*) ok "select_python3 refuses an old python3 with the per-family instructions" ;;
+      *) no "select_python3 must die with 'Python >= 3.11 is required' (got: $select_out)" ;;
+    esac
   fi
 else
   echo "  SKIP: python3 not present on this host (container)"
