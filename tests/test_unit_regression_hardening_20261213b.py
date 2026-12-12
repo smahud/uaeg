@@ -675,14 +675,32 @@ async def test_r07_spawn_env_uses_internal_cap(env, monkeypatch):
     captured: dict[str, str] = {}
 
     class _FakePopen:
+        # Full-enough Popen stand-in: __enter__/__exit__ + communicate/wait
+        # keep ANY incidental subprocess.run (e.g. the systemd scope probe
+        # on hosts whose cgroup matches ".service") working under the patch.
         def __init__(self, cmd, **kwargs):
             captured.update(kwargs.get("env") or {})
             self.pid = 4242
             self.returncode = 0
 
-        def wait(self, timeout=None):  # pragma: no cover - unused
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def communicate(self, input=None, timeout=None):  # pragma: no cover
+            return (b"", b"")
+
+        def wait(self, timeout=None):  # pragma: no cover
             return 0
 
+    # The scope probe would run a REAL systemd-run probe on hosts whose
+    # /proc/self/cgroup matches ".service" (GitHub-hosted runners do); the
+    # probe is irrelevant to the env contract under test - neutralize it.
+    monkeypatch.setattr(
+        jobs_mod.JobManager, "_scope_supported", lambda self: False
+    )
     monkeypatch.setattr(jobs_mod.subprocess, "Popen", _FakePopen)
     from uaeg import paths
     from uaeg.db import Store
