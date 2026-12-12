@@ -129,6 +129,20 @@ def _run_openssl(args: list[str], timeout: float = OPENSSL_TIMEOUT_S) -> str:
     return proc.stdout
 
 
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync so renames become durable (crash safety)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def generate_self_signed(
     cert_path: str | os.PathLike[str],
     key_path: str | os.PathLike[str],
@@ -137,11 +151,23 @@ def generate_self_signed(
 ) -> None:
     """Atomically generate a self-signed pair covering ``host`` (typed SAN).
 
-    Writes to temporary files first and renames them into place, so a crash
-    can never destroy a previously working pair or leave a certificate
-    without its key. Raises TlsProvisionError on ANY failure - there is
-    deliberately NO fallback that would produce a certificate without a
-    SAN (A1: "never generate a certificate without a SAN as fallback").
+    Crash-safety (R-01 re-audit 2026-12-13): two sequential renames can
+    never be atomic AS A PAIR - an interruption between them would leave a
+    new key beside an old certificate. The staged strategy here:
+
+    1. both files are generated as ``.tmp`` siblings and fsynced to disk
+       BEFORE either rename (the staged pair is fully durable first);
+    2. the renames are back-to-back with nothing in between that can fail
+       except the rename itself;
+    3. the parent directory is fsynced afterwards so both renames survive
+       a power loss;
+    4. recovery: ``ensure_self_signed`` validates the pair on EVERY server
+       startup, so an interrupted rotation (mismatched pair) is DETECTED
+       and rotated at the next boot - the failure window is self-healing.
+
+    Raises TlsProvisionError on ANY failure - there is deliberately NO
+    fallback that would produce a certificate without a SAN (A1: "never
+    generate a certificate without a SAN as fallback").
     """
     cert_path = Path(cert_path)
     key_path = Path(key_path)
@@ -159,18 +185,34 @@ def generate_self_signed(
                 "-keyout", str(tmp_key), "-out", str(tmp_cert),
             ]
         )
+        # fsync the staged pair so the replacement is durable BEFORE it
+        # goes live (an interruption must never publish a half-written file).
+        for tmp in (tmp_key, tmp_cert):
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         os.chmod(tmp_key, 0o600)
         os.chmod(tmp_cert, 0o644)
-        os.replace(tmp_cert, cert_path)
         os.replace(tmp_key, key_path)
-    except Exception:
-        # Never leave half-generated material behind.
+        os.replace(tmp_cert, cert_path)
+        _fsync_dir(cert_path.parent)
+    except Exception as exc:
+        # Never leave half-generated material behind, and honor the module
+        # contract: ANY failure surfaces as TlsProvisionError (callers -
+        # the server, the installer - catch exactly that type).
         for tmp in (tmp_cert, tmp_key):
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-        raise
+        if isinstance(exc, TlsProvisionError):
+            raise
+        raise TlsProvisionError(
+            f"self-signed generation for {host!r} failed during the atomic "
+            f"replacement: {exc}"
+        ) from exc
 
 
 def certificate_summary(cert_path: str | os.PathLike[str]) -> dict[str, Any]:
@@ -320,6 +362,18 @@ def ensure_self_signed(
     """
     warn = warn or (lambda msg: log.warning("%s", msg))
     cert_path, key_path = Path(cert_path), Path(key_path)
+
+    # Recover from an interrupted rotation (R-01b): a crash between the
+    # two renames leaves the pair mismatched; stale .tmp siblings from a
+    # crash BEFORE the renames linger otherwise. Clean them up (the pair
+    # itself is validated below and rotated when unusable).
+    for stale in (cert_path, key_path):
+        for tmp in (stale.with_name(stale.name + ".tmp"),):
+            try:
+                if tmp.is_file():
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
     if cert_path.is_file() and key_path.is_file():
         problems = validate_self_signed_pair(

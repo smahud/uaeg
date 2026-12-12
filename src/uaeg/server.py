@@ -43,6 +43,63 @@ from .tlsutil import (
 log = logging.getLogger("uaeg.server")
 
 
+#: R-06 (re-audit 2026-12-13): retention must run PERIODICALLY while the
+#: server is up, not only at startup - a long-running service would
+#: otherwise grow unbounded storage between restarts. One hour is far
+#: finer-grained than any of the retention windows themselves.
+RETENTION_INTERVAL_S = 3600.0
+
+
+def run_retention_pass(runtime: Runtime) -> dict[str, int]:
+    """One bounded retention pass: audit-log trim + job-artifact cleanup
+    + disk-space guard. Safe to run at any time: running jobs and their
+    output are never touched. Errors are logged, never fatal (the server
+    keeps serving); the pass is also invoked from the periodic loop and
+    from startup. Returns the job-artifact removal counters.
+    """
+    removed: dict[str, int] = {"expired": 0, "over_count": 0, "orphans": 0, "over_size": 0}
+    try:
+        trimmed = runtime.store.trim_exec_logs(keep=20_000)
+        if trimmed:
+            log.info("audit log retention: removed %d old exec_logs row(s)", trimmed)
+    except sqlite3.DatabaseError:
+        log.exception("audit log retention failed (non-fatal)")
+    try:
+        removed = runtime.jobs.cleanup_job_artifacts() or removed
+    except Exception:  # noqa: BLE001 - retention is best-effort, never fatal
+        log.exception("job artifact retention failed (non-fatal)")
+    try:
+        import shutil as _shutil
+
+        free = _shutil.disk_usage(paths.data_dir()).free
+        if free < 256 * 1024 * 1024:
+            log.warning(
+                "LOW DISK: only %.0f MiB free under %s - free space to "
+                "protect the database and job output from corruption",
+                free / (1024 * 1024), paths.data_dir(),
+            )
+    except OSError:
+        pass
+    return removed
+
+
+async def _retention_loop(runtime: Runtime) -> None:
+    """Periodic retention (R-06): bounded passes until the server stops.
+
+    Cancelling (graceful shutdown) interrupts the sleep immediately -
+    ``asyncio.CancelledError`` propagates out and the loop ends without
+    running a final pass against a shutting-down store.
+    """
+    try:
+        while True:
+            await asyncio.sleep(RETENTION_INTERVAL_S)
+            # Off-loop: the passes do synchronous filesystem + DB work; run
+            # them in a worker so the event loop keeps serving requests.
+            await asyncio.to_thread(run_retention_pass, runtime)
+    except asyncio.CancelledError:
+        pass
+
+
 class _NoSignalServer(uvicorn.Server):
     """uvicorn Server that does not install its own signal handlers, so a
     single top-level handler can drive both listeners."""
@@ -59,15 +116,23 @@ class ListenerFailed(Exception):
 def _resolve_tls_files(config: Config) -> tuple[str, str]:
     """Validated certificate/key paths for the configured TLS mode.
 
-    Generates the self-signed pair on demand in self-signed mode. Raises
-    ConfigError (fail closed) when the files are missing or unloadable.
+    Self-signed material is validated on EVERY startup (R-01 re-audit
+    2026-12-13): the shared tlsutil manager reuses a pair only when it
+    parses, the key matches, a SAN covers the configured host and it is not
+    near expiry - and ROTATES it otherwise. The previous code validated only
+    when the files were missing, so a mismatched/expired/wrong-SAN pair
+    silently kept serving. Manual/certbot material must parse, LOAD and be
+    unexpired (fail closed); a SAN mismatch warns loudly. Raises ConfigError
+    for unusable material - the server never starts silently insecure.
     """
     cert_path, key_path = _resolve_tls_paths(config)
 
-    if config.tls.mode == "self-signed" and (
-        not os.path.isfile(cert_path) or not os.path.isfile(key_path)
-    ):
+    if config.tls.mode == "self-signed":
+        # Validation + reuse/rotate decision on every startup (not only when
+        # the files are missing). Rotation is crash-safe and loud.
         _ensure_self_signed(config)
+    elif config.tls.mode in ("manual", "certbot"):
+        _validate_external_tls(config, cert_path, key_path)
 
     if not os.path.isfile(cert_path) or not os.path.isfile(key_path):
         raise ConfigError(
@@ -90,6 +155,54 @@ def _resolve_tls_files(config: Config) -> tuple[str, str]:
             "format and file permissions) and restart."
         ) from exc
     return cert_path, key_path
+
+
+def _validate_external_tls(
+    config: Config, cert_path: str | None, key_path: str | None
+) -> None:
+    """R-01 (re-audit 2026-12-13): validate manual/certbot material.
+
+    - unparseable or EXPIRED certificate -> ConfigError (fail closed: never
+      silently start with invalid TLS material);
+    - certificate SAN not covering the configured public host -> loud
+      warning (operators may deliberately pin a differently-named cert, but
+      hosted clients will fail hostname verification - it must not be
+      silent);
+    - near-expiry is surfaced by the caller's expiry warning.
+    """
+    from .tlsutil import (
+        TlsProvisionError,
+        certificate_covers_host,
+        certificate_summary,
+        expires_within,
+    )
+
+    if not cert_path or not os.path.isfile(cert_path):
+        return  # missing-file handling is the caller's job (fail closed there)
+    try:
+        summary = certificate_summary(cert_path)
+    except TlsProvisionError as exc:
+        raise ConfigError(
+            f"cannot parse the TLS certificate {cert_path}: {exc}. Provide a "
+            "valid PEM certificate and restart."
+        ) from exc
+    if expires_within(cert_path, 0):
+        raise ConfigError(
+            f"the TLS certificate {cert_path} has EXPIRED "
+            f"(notAfter={summary.get('not_after')}). Renew it "
+            "(`certbot renew` or replace the manual pair) and restart the "
+            "service - refusing to start with invalid TLS material."
+        )
+    if not certificate_covers_host(summary, config.public_host):
+        log.warning(
+            "TLS certificate %s does not cover the configured public host "
+            "%r (SAN: %s). Hosted MCP clients will fail hostname "
+            "verification. Fix public_host or provide a matching "
+            "certificate.",
+            cert_path,
+            config.public_host,
+            ", ".join(summary.get("san") or []) or "none",
+        )
 
 
 def _build_ssl_context(
@@ -233,39 +346,10 @@ async def _amain(config: Config) -> int:
         ) from exc
     runtime = Runtime(config, store)
 
-    # Audit-log retention (B-11): one bounded pass at startup keeps exec_logs
-    # from growing without limit on a long-lived VPS. 20k rows of redacted
-    # audit history is far beyond single-operator needs.
-    try:
-        removed = store.trim_exec_logs(keep=20_000)
-        if removed:
-            log.info("audit log retention: removed %d old exec_logs row(s)", removed)
-    except sqlite3.DatabaseError:
-        log.exception("audit log retention failed (non-fatal)")
-
-    # Job-artifact retention (C4, audit 2026-12-13): bounded on-disk job
-    # output (capped per stream by the shim at exec.max_job_output_bytes,
-    # plus this age/count pass over finished job directories).
-    try:
-        runtime.jobs.cleanup_job_artifacts()
-    except Exception:  # noqa: BLE001 - retention is best-effort at startup
-        log.exception("job artifact retention failed (non-fatal)")
-
-    # Disk-space guard (D4, audit 2026-12-13): a nearly-full data filesystem
-    # is the precondition for database corruption and lost writes - say it
-    # loudly BEFORE anything is written this run.
-    try:
-        import shutil as _shutil
-
-        free = _shutil.disk_usage(paths.data_dir()).free
-        if free < 256 * 1024 * 1024:
-            log.warning(
-                "LOW DISK: only %.0f MiB free under %s - free space to "
-                "protect the database and job output from corruption",
-                free / (1024 * 1024), paths.data_dir(),
-            )
-    except OSError:
-        pass
+    # Retention (B-11/C4/R-06): ONE bounded pass at startup, then the
+    # periodic loop below keeps a long-lived service storage-bounded
+    # without requiring a restart. Never deletes active job output.
+    run_retention_pass(runtime)
 
     # Reconcile persisted state with a possibly-restarted server.
     job_counts = runtime.jobs.reattach()
@@ -386,6 +470,11 @@ async def _amain(config: Config) -> int:
     dash_task = asyncio.create_task(
         _supervised_serve(dashboard_server, "dashboard"), name="uaeg-dashboard"
     )
+    # R-06: periodic retention until shutdown (canceled in the finally
+    # block below, together with the listeners).
+    retention_task = asyncio.create_task(
+        _retention_loop(runtime), name="uaeg-retention"
+    )
 
     # Supervision: if EITHER listener dies for ANY reason (bind failure,
     # crash, unexpected return) while the service is supposed to run, stop
@@ -414,6 +503,15 @@ async def _amain(config: Config) -> int:
     try:
         await stop
     finally:
+        # Graceful shutdown: stop the periodic retention pass FIRST (R-06 -
+        # its cancellation is immediate; a final pass against a closing
+        # store would be a race), then the listeners. The bounded wait lets
+        # an in-flight retention worker finish before the store closes (a
+        # pass is seconds at most; the suppressed timeout keeps shutdown
+        # bounded either way).
+        retention_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            await asyncio.wait_for(retention_task, timeout=5)
         for task in (mcp_task, dash_task):
             if not task.done():
                 try:

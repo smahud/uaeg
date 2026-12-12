@@ -72,6 +72,15 @@ class ExecConfig:
     #: can no longer fill the disk. Backward compatible: older configs
     #: without the field get the default.
     max_job_output_bytes: int = 67_108_864  # 64 MiB per stream
+    #: R-06 (re-audit 2026-12-13): long-running retention + concurrency
+    #: limits. Retention now runs PERIODICALLY (not only at startup) and
+    #: the storage caps below are enforced on every pass; max_concurrent_jobs
+    #: bounds how many background jobs may be live at once.
+    #: All fields are backward compatible: older configs get the defaults.
+    max_concurrent_jobs: int = 16
+    job_retention_days: int = 14
+    job_retention_count: int = 400
+    max_total_job_bytes: int = 4_294_967_296  # 4 GiB total job artifact storage
     restricted_paths: list[str] = field(default_factory=list)
 
 
@@ -231,6 +240,18 @@ class Config:
         if self.exec.max_job_output_bytes < 1024 * 1024:
             raise ConfigError(
                 "exec.max_job_output_bytes must be at least 1048576 (1 MiB)"
+            )
+        # R-06 (re-audit 2026-12-13): retention/concurrency bounds must be
+        # sane, or a typo'd config silently disables the storage ceiling.
+        if self.exec.max_concurrent_jobs < 1:
+            raise ConfigError("exec.max_concurrent_jobs must be at least 1")
+        if self.exec.job_retention_days < 1:
+            raise ConfigError("exec.job_retention_days must be at least 1")
+        if self.exec.job_retention_count < 1:
+            raise ConfigError("exec.job_retention_count must be at least 1")
+        if self.exec.max_total_job_bytes < 1024 * 1024:
+            raise ConfigError(
+                "exec.max_total_job_bytes must be at least 1048576 (1 MiB)"
             )
         # C8 (audit 2026-12-12): a missing exec.shell is the first breakage
         # on distributions without bash (Alpine ships BusyBox ash; /bin/bash

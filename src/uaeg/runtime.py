@@ -27,6 +27,10 @@ class Runtime:
             store,
             shell=config.exec.shell,
             max_output_bytes=config.exec.max_job_output_bytes,
+            max_concurrent_jobs=config.exec.max_concurrent_jobs,
+            retention_days=config.exec.job_retention_days,
+            retention_count=config.exec.job_retention_count,
+            max_total_bytes=config.exec.max_total_job_bytes,
         )
         self.sessions = SessionManager(
             store,

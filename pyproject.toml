@@ -24,8 +24,14 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-    "mcp==1.27.0",
-    "starlette==0.50.0",
+    # Security pins (audit 2026-12-13, dependency remediation): mcp 1.27.0
+    # carried PYSEC-2026-3481/3482/3483 + CVE-2026-59951/116684/116685/116686/
+    # 115563 (fixed in 1.27.2/1.28.1/1.30.0); starlette 0.50.0 carried
+    # PYSEC-2026-161/2280/2281/248/249 (fixed in 1.0.1..1.3.1). 1.30.0's
+    # starlette constraint (>=0.27, no upper bound) accepts 1.3.1; the full
+    # unit/e2e suites pass against these pins (verified 2026-12-13).
+    "mcp==1.30.0",
+    "starlette==1.3.1",
     "uvicorn==0.44.0",
 ]
 

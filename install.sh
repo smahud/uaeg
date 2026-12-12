@@ -1606,6 +1606,32 @@ if [[ $UPGRADING -eq 1 && $PUBLIC_HOST_GIVEN -eq 0 && $TLS_MODE_GIVEN -eq 0 ]]; 
   say "upgrade: keeping the existing public_host and TLS configuration"
 else
   PUBLIC_HOST="${DOMAIN:-$PUBLIC_IP}"
+  if [[ -z "$PUBLIC_HOST" && $UPGRADING -eq 1 && -f "$CONFIG_FILE" ]]; then
+    # R-02 (re-audit 2026-12-13): a reconfiguration (e.g. an explicit
+    # --self-signed) without --domain/--public-ip must NOT mint the
+    # certificate for a freshly auto-detected address while the config
+    # keeps its existing public_host - the SAN and public_host would
+    # silently disagree after the upgrade. Read the existing configured
+    # host and provision for THAT instead (an explicit --domain/--public-ip
+    # still replaces it; the branches above handled the no-flags case).
+    EXISTING_PUBLIC_HOST=""
+    if _existing_host="$(app_python - "$CONFIG_FILE" <<'PY' 2>/dev/null
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+    host = cfg.get("public_host") or ""
+    print(host if isinstance(host, str) else "")
+except Exception:
+    pass
+PY
+    )"; then
+      EXISTING_PUBLIC_HOST="${_existing_host//[[:space:]]/}"
+    fi
+    if [[ -n "$EXISTING_PUBLIC_HOST" && "$EXISTING_PUBLIC_HOST" != "localhost" ]]; then
+      PUBLIC_HOST="$EXISTING_PUBLIC_HOST"
+      say "upgrade: no --domain/--public-ip given - keeping the existing public_host '$PUBLIC_HOST' so the certificate SAN and the configuration stay consistent"
+    fi
+  fi
   if [[ -z "$PUBLIC_HOST" ]]; then
     # A2 (audit 2026-12-13): host detection must not collapse to 'localhost'
     # just because the host has no default IPv4 route (LAN-only servers,

@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege (audit 2026-12-13): CI only needs to read the repo.
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -48,7 +52,7 @@ jobs:
         run: python -m pytest tests/test_e2e_dashboard_auth.py tests/test_e2e_hardening.py -v
 
       - name: Run end-to-end installer repair test (canonical recovery command, manual TLS + public dashboard)
-        run: python -m pytest tests/test_e2e_installer_repair.py -v
+        run: python -m pytest tests/test_e2e_installer_repair.py tests/test_e2e_upgrade_hostname_consistency.py -v
 
   os-support:
     name: OS support tests (detection + package mapping)
@@ -116,7 +120,7 @@ jobs:
           python-version: "3.12"
       - run: pip install pip-audit
       - name: Audit pinned dependencies
-        run: pip-audit --skip-editable -r <(printf 'mcp==1.27.0\nstarlette==0.50.0\nuvicorn==0.44.0\n')
+        run: pip-audit --skip-editable -r <(printf 'mcp==1.30.0\nstarlette==1.3.1\nuvicorn==0.44.0\n')
 
   upgrade-contract:
     name: Safe-upgrade contract tests (bootstrap + updater)

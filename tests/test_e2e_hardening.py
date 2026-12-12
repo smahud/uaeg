@@ -383,7 +383,14 @@ async def test_server_clean_error_on_invalid_tls_cert(env):
     proc = _spawn_serve(env)
     rc, out = await _wait_dead(proc, timeout=25)
     assert rc == 2
-    assert "cannot load the TLS certificate" in out
+    # R-01 (re-audit 2026-12-13): the parse-level validation now fires
+    # FIRST with the more specific "cannot parse the TLS certificate"
+    # message; both it and the load-probe message are clean ConfigErrors.
+    assert (
+        "cannot parse the TLS certificate" in out
+        or "cannot load the TLS certificate" in out
+    )
+    assert "Provide a valid PEM certificate" in out
     assert "Traceback" not in out
 
 

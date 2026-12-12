@@ -98,17 +98,25 @@ def _proc_start_time(pid: int | None) -> int | None:
 
 
 def _pid_identity_matches(pid: int | None, expected_start: int | None) -> bool:
-    """True when the pid is alive AND (when known) started at expected_start.
+    """True when the pid is alive AND provably started at expected_start.
 
-    Legacy rows without a stamped start time (pre-1.1.1) fall back to the
-    boot-id-guarded liveness check - the previous behavior.
+    R-05 (re-audit 2026-12-13): liveness alone - even within the same boot
+    - cannot prove a persisted pid still refers to the process UAEG spawned:
+    pids are recycled within minutes on a busy host. The 22nd field of
+    /proc/<pid>/stat (starttime) is unique per process incarnation, so
+    (boot_id, pid, starttime) together prove identity.
+
+    Legacy rows WITHOUT a stamped start time (pre-1.1.1) can no longer be
+    treated as proven: an unprovable pid is NEVER signalled or re-attached
+    (the previous lenient fallback returned True for them). Such jobs are
+    marked interrupted at startup reconciliation instead.
     """
     if not pid:
         return False
+    if expected_start is None:
+        return False  # identity cannot be established - unproven, not trusted
     if not _pid_alive(pid):
         return False
-    if expected_start is None:
-        return True  # legacy row: cannot disprove; boot-id guard still applies
     return _proc_start_time(pid) == expected_start
 
 
@@ -120,6 +128,34 @@ def _rmtree_quiet(path: Path) -> bool:
     except OSError as exc:
         log.warning("job retention: could not remove %s: %s", path, exc)
         return False
+
+
+def _dir_size(path: Path) -> int:
+    """Best-effort recursive size of a directory (0 on any error/absence)."""
+    total = 0
+    try:
+        for entry in path.rglob("*"):
+            try:
+                if entry.is_file():
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
+
+
+def _dir_stamp(path: Path, row: dict[str, Any] | None) -> float:
+    """Sort key for retention: DB started_at when known, else dir mtime."""
+    if row and row.get("started_at"):
+        try:
+            return float(str(row["started_at"])[:19].replace("-", "").replace("T", ""))
+        except ValueError:
+            pass
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _group_alive(pgid: int) -> bool:
@@ -180,12 +216,53 @@ class JobRuntime:
     job_id: str
     shim_pid: int
     task: asyncio.Task | None = None
+    # R-05: the /proc start time stamped when the shim was spawned (or read
+    # from the pid_start file for re-attached jobs). The watcher verifies
+    # identity against it on EVERY poll; a mismatch means pid recycling.
+    pid_start: int | None = None
     # The Popen handle of the shim (None for jobs re-attached after a
     # restart - those shims are children of the PREVIOUS server process
     # and are reaped by init, not by us). Keeping the handle lets the
     # watcher reap the shim deterministically instead of leaving a zombie
     # until the next unrelated subprocess call (v0.3.4).
     proc: subprocess.Popen | None = None
+
+
+# R-07 (re-audit 2026-12-13): reserved INTERNAL environment variables set by
+# the job manager for the shim. Caller-provided values for these names are
+# refused (dropped with a warning) and the internal value is applied AFTER
+# the caller's environment, so an agent can never raise its own output cap
+# or otherwise override resource limits / process control.
+RESERVED_JOB_ENV = frozenset({"UAEG_JOB_OUTPUT_CAP"})
+
+
+def build_job_env(
+    caller_env: dict[str, str] | None, output_cap: int
+) -> dict[str, str]:
+    """Compose the shim environment: caller values first (minus reserved
+    names), internal settings LAST (R-07: callers cannot override them).
+
+    Extracted as a pure function so the override-rejection contract is
+    directly unit-testable.
+    """
+    full_env = os.environ.copy()
+    if caller_env:
+        for k, v in caller_env.items():
+            if k in RESERVED_JOB_ENV:
+                log.warning(
+                    "job env: refusing caller override of reserved internal "
+                    "variable %s (internal settings cannot be overridden)",
+                    k,
+                )
+                continue
+            full_env[k] = str(v)
+    # C4/R-07: bounded background-job output. The shim stops appending to
+    # stdout/stderr once a stream reaches this many bytes (truncation is
+    # recorded in <stream>.truncated) - a runaway `yes` background job can
+    # no longer fill the disk. Applied AFTER caller values so the cap is
+    # always the operator-configured one.
+    full_env["UAEG_JOB_OUTPUT_CAP"] = str(output_cap)
+    return full_env
 
 
 class JobManager:
@@ -195,12 +272,22 @@ class JobManager:
         shell: str = "/bin/bash",
         poll_interval: float = 0.5,
         max_output_bytes: int = 67_108_864,
+        max_concurrent_jobs: int = 16,
+        retention_days: int = 14,
+        retention_count: int = 400,
+        max_total_bytes: int = 4_294_967_296,
     ):
         self.store = store
         self.shell = shell
         self.poll_interval = poll_interval
         # C4: per-stream on-disk job output cap (from exec.max_job_output_bytes).
         self.max_output_bytes = max_output_bytes
+        # R-06 (re-audit 2026-12-13): live-job concurrency ceiling and the
+        # retention knobs applied by every (startup AND periodic) pass.
+        self.max_concurrent_jobs = max_concurrent_jobs
+        self.retention_days = retention_days
+        self.retention_count = retention_count
+        self.max_total_bytes = max_total_bytes
         self._runtime: dict[str, JobRuntime] = {}
         self._started_at = time.monotonic()
         # Lazy, cached probe result for transient-scope support (None = not
@@ -270,6 +357,20 @@ class JobManager:
         key_id: str | None = None,
         key_name: str | None = None,
     ) -> dict[str, Any]:
+        # R-06: live-job concurrency ceiling. Unbounded job growth is a
+        # reliability defect (fork bombs / agent loops) even with per-stream
+        # output caps; reject with an actionable message instead.
+        try:
+            running_now = len(self.store.running_jobs())
+        except Exception:  # noqa: BLE001 - DB errors must not spawn jobs
+            raise JobError("cannot read the job table to enforce the job limit")
+        if running_now >= self.max_concurrent_jobs:
+            raise JobError(
+                f"concurrent background job limit reached "
+                f"({self.max_concurrent_jobs}); wait for running jobs to "
+                "finish (job_list), cancel them (job_cancel), or raise "
+                "exec.max_concurrent_jobs in the configuration"
+            )
         job_id = "job-" + uuid.uuid4().hex
         job_dir = paths.jobs_dir() / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -278,15 +379,7 @@ class JobManager:
         except OSError:
             pass
 
-        full_env = os.environ.copy()
-        # C4 (audit 2026-12-13): bounded background-job output. The shim
-        # stops appending to stdout/stderr once a stream reaches this many
-        # bytes (truncation is recorded in <stream>.truncated) - a runaway
-        # `yes` background job can no longer fill the disk.
-        full_env["UAEG_JOB_OUTPUT_CAP"] = str(self.max_output_bytes)
-        if env:
-            for k, v in env.items():
-                full_env[k] = str(v)
+        full_env = build_job_env(env, self.max_output_bytes)
 
         out_f = open(job_dir / "stdout", "ab", buffering=0)
         err_f = open(job_dir / "stderr", "ab", buffering=0)
@@ -390,15 +483,17 @@ class JobManager:
         # C3: stamp the shim's process start time next to the boot id so a
         # later restart can PROVE the pid still belongs to our shim (pid
         # recycling within the same boot makes liveness alone untrustworthy).
-        try:
-            start_time = _proc_start_time(proc.pid)
-            if start_time is not None:
+        start_time = _proc_start_time(proc.pid)
+        if start_time is not None:
+            try:
                 (job_dir / "pid_start").write_text(
                     f"{start_time}\n", encoding="ascii"
                 )
-        except OSError:
-            pass
-        runtime = JobRuntime(job_id=job_id, shim_pid=proc.pid, proc=proc)
+            except OSError:
+                pass
+        runtime = JobRuntime(
+            job_id=job_id, shim_pid=proc.pid, proc=proc, pid_start=start_time
+        )
         self._runtime[job_id] = runtime
         runtime.task = asyncio.get_running_loop().create_task(
             self._watch(runtime), name=f"uaeg-job-{job_id}"
@@ -595,7 +690,9 @@ class JobManager:
             while True:
                 await asyncio.sleep(self.poll_interval)
                 try:
-                    if self._check_once(runtime.job_id, runtime.shim_pid):
+                    if self._check_once(
+                        runtime.job_id, runtime.shim_pid, runtime.pid_start
+                    ):
                         await self._reap_shim(runtime)
                         return
                 except Exception:  # noqa: BLE001 - a transient DB error must
@@ -624,8 +721,20 @@ class JobManager:
         except Exception:  # noqa: BLE001 - reaping is best-effort
             pass
 
-    def _check_once(self, job_id: str, shim_pid: int | None) -> bool:
-        """Return True when the job reached a final state."""
+    def _check_once(
+        self, job_id: str, shim_pid: int | None, pid_start: int | None = None
+    ) -> bool:
+        """Return True when the job reached a final state.
+
+        R-05 (re-audit 2026-12-13): when the stamped start time is known, the
+        watcher verifies the shim's identity on EVERY poll. A pid that is
+        alive but no longer provably ours (pid recycling after the shim died
+        and was reaped) finalizes the job as interrupted - it is NEVER
+        signalled and never treated as the original job. For shims spawned
+        by THIS process (an unreaped Popen handle exists), liveness alone is
+        sufficient identity: the kernel cannot recycle a pid of a child the
+        parent has not reaped yet.
+        """
         job = self.store.get_job(job_id)
         if not job or job["status"] in FINAL_STATES:
             self._runtime.pop(job_id, None)
@@ -643,6 +752,17 @@ class JobManager:
             self.store.update_job(job_id, "interrupted", exit_code=None, finished=True)
             self._runtime.pop(job_id, None)
             log.warning("job %s interrupted (process gone, no exit recorded)", job_id)
+            return True
+        if pid_start is not None and _proc_start_time(shim_pid) != pid_start:
+            # The pid exists but is a DIFFERENT process now (ours exited and
+            # was reaped, the number got recycled). Never signal it.
+            self.store.update_job(job_id, "interrupted", exit_code=None, finished=True)
+            self._runtime.pop(job_id, None)
+            log.warning(
+                "job %s interrupted (pid %s was recycled - identity no longer "
+                "provable; not signalling the unrelated process)",
+                job_id, shim_pid,
+            )
             return True
         return False
 
@@ -689,19 +809,31 @@ class JobManager:
     # Retention (C4): bounded job artifact storage
     # ------------------------------------------------------------------
     def cleanup_job_artifacts(
-        self, keep_days: int = 14, keep_count: int = 400
+        self,
+        keep_days: int | None = None,
+        keep_count: int | None = None,
+        max_total_bytes: int | None = None,
     ) -> dict[str, int]:
         """Delete job output directories beyond the retention policy.
 
         Only FINALIZED jobs (completed/failed/cancelled/interrupted) are ever
         removed - a running job's dir is never touched. Deletes, in order:
         (1) finalized jobs older than ``keep_days`` (by DB started_at), then
-        (2) the oldest finalized dirs beyond ``keep_count``. Orphan dirs with
-        no DB row at all are treated as finalized debris and removed after
-        the same keep_days window (mtime-based). Runs at server startup so a
-        long-lived VPS cannot accumulate unbounded job output (C4).
+        (2) the oldest finalized dirs beyond ``keep_count``, then
+        (3) oldest-first until the total size of retained job artifacts is
+        under ``max_total_bytes`` (R-06 re-audit 2026-12-13: a size ceiling
+        protects hosts whose jobs write large-but-not-old output). Orphan
+        dirs with no DB row at all are treated as finalized debris and
+        removed after the same keep_days window (mtime-based). Called at
+        server startup AND periodically while the server runs, so a
+        long-lived VPS cannot accumulate unbounded job output.
         """
-        removed = {"expired": 0, "over_count": 0, "orphans": 0}
+        keep_days = self.retention_days if keep_days is None else keep_days
+        keep_count = self.retention_count if keep_count is None else keep_count
+        max_total_bytes = (
+            self.max_total_bytes if max_total_bytes is None else max_total_bytes
+        )
+        removed = {"expired": 0, "over_count": 0, "orphans": 0, "over_size": 0}
         jobs_dir = paths.jobs_dir()
         if not jobs_dir.is_dir():
             return removed
@@ -748,11 +880,53 @@ class JobManager:
         for _, name in finalized[: max(0, excess)]:
             if _rmtree_quiet(jobs_dir / name):
                 removed["over_count"] += 1
+        # R-06: total-size ceiling. Oldest-first removal (running jobs are
+        # exempt and never deleted; if the RUNNING jobs alone exceed the
+        # cap, that is surfaced loudly instead of silently ignored).
+        if max_total_bytes and max_total_bytes > 0:
+            candidates = sorted(
+                (
+                    (_dir_stamp(entry, by_id.get(entry.name)), entry)
+                    for entry in jobs_dir.iterdir()
+                    if entry.is_dir()
+                    and (
+                        (row := by_id.get(entry.name)) is None
+                        or row["status"] != "running"
+                    )
+                ),
+            )
+            total = 0
+            sizes: dict[str, int] = {}
+            for _, entry in candidates:
+                size = _dir_size(entry)
+                sizes[entry.name] = size
+                total += size
+            if total > max_total_bytes:
+                for _, entry in candidates:
+                    if total <= max_total_bytes:
+                        break
+                    size = sizes.get(entry.name, 0)
+                    if _rmtree_quiet(entry):
+                        removed["over_size"] += 1
+                        total -= size
+                running_size = sum(
+                    _dir_size(jobs_dir / name)
+                    for name, r in by_id.items()
+                    if r["status"] == "running" and (jobs_dir / name).is_dir()
+                )
+                if total > max_total_bytes:
+                    log.warning(
+                        "job artifact retention: finalized artifacts are now "
+                        "%d bytes but running jobs alone hold %d bytes "
+                        "(cap %d) - the cap cannot be met while they run",
+                        total, running_size, max_total_bytes,
+                    )
         if any(removed.values()):
             log.info(
                 "job artifact retention: removed %d expired, %d over-count, "
-                "%d orphan dir(s)",
+                "%d orphan, %d over-size dir(s)",
                 removed["expired"], removed["over_count"], removed["orphans"],
+                removed["over_size"],
             )
         return removed
 
@@ -794,7 +968,21 @@ class JobManager:
                 # would make the watcher - and a later cancel() - target an
                 # unrelated process.
                 stamped_start = self._read_pid_start(job_id)
-                if stamped_start is not None and _proc_start_time(pid) != stamped_start:
+                if stamped_start is None:
+                    # R-05 (re-audit 2026-12-13): legacy rows WITHOUT a
+                    # stamped start time cannot be proven - the pid may
+                    # belong to a recycled, unrelated process. Mark
+                    # interrupted; do NOT re-attach a watcher and never
+                    # signal an unproven process.
+                    self.store.update_job(job_id, "interrupted", finished=True)
+                    counts["interrupted"] += 1
+                    log.warning(
+                        "job %s marked interrupted (legacy row without "
+                        "identity stamp: pid %s cannot be proven ours)",
+                        job_id, pid,
+                    )
+                    continue
+                if _proc_start_time(pid) != stamped_start:
                     self.store.update_job(job_id, "interrupted", finished=True)
                     counts["interrupted"] += 1
                     log.warning(
@@ -803,7 +991,9 @@ class JobManager:
                         job_id, pid,
                     )
                     continue
-                runtime = JobRuntime(job_id=job_id, shim_pid=pid)
+                runtime = JobRuntime(
+                    job_id=job_id, shim_pid=pid, pid_start=stamped_start
+                )
                 self._runtime[job_id] = runtime
                 runtime.task = asyncio.get_running_loop().create_task(
                     self._watch(runtime), name=f"uaeg-job-{job_id}"

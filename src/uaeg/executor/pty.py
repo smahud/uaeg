@@ -56,6 +56,12 @@ _EXITED_GRACE_S = 60.0
 # bound (mirrors the sync-exec output cap of 1 MiB).
 _MAX_PENDING_INPUT = 1 << 20
 
+#: R-07 (re-audit 2026-12-13): internal session variable injected by the
+#: session manager. A caller-provided value would be an override of an
+#: internal identifier - refused (applied after caller values, like the
+#: job shim's reserved variables).
+RESERVED_SESSION_ENV = frozenset({"UAEG_SESSION_ID"})
+
 
 class SessionError(Exception):
     pass
@@ -93,6 +99,13 @@ class TerminalSession:
         # immediately (suspended foreground process, full tty buffer) is queued
         # here and drained by the event loop when the tty becomes writable.
         self._pending = bytearray()
+        # R-04 (re-audit 2026-12-13): the pending queue is mutated from the
+        # event loop (write/drain) AND from termination workers (clears);
+        # all mutations happen under this lock. The SIZE CHECK in write()
+        # happens BEFORE any mutation, so a rejected write leaves the queue
+        # exactly as it was (the old code appended first and asked later,
+        # letting rejected writes grow the backlog past the cap).
+        self._pending_lock = threading.Lock()
         self._drain_armed = False
         # Serializes the closed check-then-set + fd swap across the event-loop
         # thread and to_thread termination workers (B-7).
@@ -152,37 +165,57 @@ class TerminalSession:
         The remainder is queued and flushed by the SessionManager's write
         drain when the tty becomes writable, so the event loop is never
         blocked. Returns the number of bytes accepted for delivery.
+
+        R-04 (re-audit 2026-12-13): the backlog cap is enforced BEFORE any
+        mutation - a rejected write never changes the queue (the previous
+        append-then-check let repeated rejected writes grow the backlog
+        without bound while still returning errors). A single write larger
+        than the whole cap is rejected outright: it could never be delivered
+        in full if the tty stalls, and rejecting it up front is the only way
+        to keep the ordering guarantee (queue stays FIFO, untouched).
         """
         if self.closed or self.master_fd < 0:
             raise SessionError("session is closed")
         if not data:
             return 0
-        if self._pending:
-            # Previous input has not been consumed by the tty yet; keep order.
-            self._pending += data
-            accepted = len(data)
-        else:
-            try:
-                accepted = os.write(self.master_fd, data)
-            except BlockingIOError:
-                accepted = 0
-            except OSError as exc:
-                # EIO/EBADF when the child just exited and the master fd was
-                # closed concurrently: report a closed session to the caller
-                # instead of leaking a raw OSError as an internal tool error.
-                raise SessionError("session is closed") from exc
-            if accepted < len(data):
-                self._pending += data[accepted:]
+        with self._pending_lock:
+            if len(data) > _MAX_PENDING_INPUT:
+                raise self._input_backlog_error(len(self._pending), len(data))
+            if self._pending:
+                # Previous input has not been consumed by the tty yet; keep
+                # order. Reject when the PROJECTED size would exceed the cap
+                # - without mutating the queue.
+                if len(self._pending) + len(data) > _MAX_PENDING_INPUT:
+                    raise self._input_backlog_error(len(self._pending), len(data))
+                self._pending += data
                 accepted = len(data)
-        if len(self._pending) > _MAX_PENDING_INPUT:
-            raise SessionError(
-                "session input backlog exceeds "
-                f"{_MAX_PENDING_INPUT} bytes: the session's foreground process "
-                "is not reading its terminal (suspended with Ctrl-Z, or stalled). "
-                "Resume the process, or close the session."
-            )
+            else:
+                try:
+                    accepted = os.write(self.master_fd, data)
+                except BlockingIOError:
+                    accepted = 0
+                except OSError as exc:
+                    # EIO/EBADF when the child just exited and the master fd was
+                    # closed concurrently: report a closed session to the caller
+                    # instead of leaking a raw OSError as an internal tool error.
+                    raise SessionError("session is closed") from exc
+                if accepted < len(data):
+                    # Only the undelivered remainder is queued; it is <= len(data)
+                    # <= the cap (checked above), so the invariant holds.
+                    self._pending += data[accepted:]
+                    accepted = len(data)
         self.last_activity = time.time()
         return accepted
+
+    @staticmethod
+    def _input_backlog_error(queued: int, incoming: int) -> SessionError:
+        return SessionError(
+            f"session input backlog cap exceeded (queued {queued} bytes, "
+            f"incoming {incoming} bytes, cap {_MAX_PENDING_INPUT}): the "
+            "session's foreground process is not reading its terminal "
+            "(suspended with Ctrl-Z, or stalled). Resume the process, or "
+            "close the session."
+        )
 
     def resize(self, cols: int, rows: int) -> None:
         if self.closed or self.master_fd < 0:
@@ -271,9 +304,18 @@ class SessionManager:
         session_id = uuid.uuid4().hex
         child_env = os.environ.copy()
         child_env.setdefault("TERM", "xterm-256color")
-        child_env["UAEG_SESSION_ID"] = session_id
         for k, v in (env or {}).items():
+            if k in RESERVED_SESSION_ENV:
+                # R-07 (re-audit 2026-12-13): internal identifiers cannot be
+                # overridden by callers (see jobs.build_job_env).
+                log.warning(
+                    "session env: refusing caller override of reserved "
+                    "internal variable %s", k,
+                )
+                continue
             child_env[k] = str(v)
+        # Applied AFTER caller values: the session id is the one UAEG mints.
+        child_env["UAEG_SESSION_ID"] = session_id
 
         loop = self._loop or asyncio.get_running_loop()
         self._loop = loop
@@ -517,22 +559,27 @@ class SessionManager:
             self._disarm_input_drain(session)
             return
         try:
-            n = os.write(fd, bytes(session._pending))
+            with session._pending_lock:
+                chunk = bytes(session._pending)
+            n = os.write(fd, chunk)
         except BlockingIOError:
             return  # still stalled; the writer stays armed
         except OSError:
             self._disarm_input_drain(session)
             return
-        if n > 0:
-            del session._pending[:n]
-        if not session._pending:
+        with session._pending_lock:
+            if n > 0:
+                del session._pending[:n]
+            drained = not session._pending
+        if drained:
             self._disarm_input_drain(session)
 
     def _disarm_input_drain(self, session: TerminalSession) -> None:
-        session._pending.clear()
-        if not session._drain_armed:
-            return
-        session._drain_armed = False
+        with session._pending_lock:
+            session._pending.clear()
+            if not session._drain_armed:
+                return
+            session._drain_armed = False
         loop = self._loop
         fd = session.master_fd
         if loop is not None and fd >= 0:
@@ -668,7 +715,8 @@ class SessionManager:
                 os.close(fd)
             except OSError:
                 pass
-            session._pending.clear()
+            with session._pending_lock:
+                session._pending.clear()
             # Task.cancel() is not thread-safe: run it on the loop thread
             # (this closure is dispatched there when called from a worker).
             if session._reaper and not session._reaper.done() and reaped:

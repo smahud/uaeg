@@ -55,6 +55,10 @@ Defaults shown; the config file needs only the keys you want to change.
     "max_output_bytes": 1048576,
     "max_sessions": 16,
     "max_job_output_bytes": 67108864,
+    "max_concurrent_jobs": 16,
+    "job_retention_days": 14,
+    "job_retention_count": 400,
+    "max_total_job_bytes": 4294967296,
     "pty_buffer_bytes": 262144,
     "restricted_paths": []
   },
@@ -82,6 +86,10 @@ Defaults shown; the config file needs only the keys you want to change.
 | `exec.max_output_bytes` | integer | `1048576` | Per-stream capture cap (bytes) for synchronous `shell_exec` |
 | `exec.max_sessions` | integer | `16` | Maximum concurrent PTY sessions |
 | `exec.max_job_output_bytes` | integer | `67108864` | Per-stream on-disk cap (bytes) for background job `stdout`/`stderr` files. When a job produces more, the shim stops appending, drains the rest (so the command never blocks), and records a `<stream>.truncated` marker — a runaway `yes` background job can no longer fill the disk. Old configs without the field get the default (backward compatible) |
+| `exec.max_concurrent_jobs` | integer | `16` | Maximum simultaneously RUNNING background jobs; further `shell_exec(background=true)` requests are rejected with an actionable error until jobs finish or are cancelled (bounded job growth, re-audit 2026-12-13). Old configs without the field get the default |
+| `exec.job_retention_days` | integer | `14` | Age cutoff (days) for finalized job artifact directories, enforced by the retention pass that now runs at startup AND periodically (hourly) while the service runs — a long-lived server stays storage-bounded without a restart. Old configs without the field get the default |
+| `exec.job_retention_count` | integer | `400` | Maximum retained FINALIZED job directories (oldest removed beyond the cap). Running jobs are never touched. Old configs without the field get the default |
+| `exec.max_total_job_bytes` | integer | `4294967296` | Total-size ceiling (bytes) for job artifact storage: oldest finalized directories are removed until the total is under the cap; if running jobs alone exceed it, a loud warning is logged (they are never deleted). Old configs without the field get the default |
 | `exec.pty_buffer_bytes` | integer | `262144` | Per-session PTY output ring buffer (bytes) |
 | `exec.restricted_paths` | array | `[]` | Advisory restricted directories, communicated via `server_info` — **not a security boundary** (FR-014) |
 | `network.allowed_dashboard_cidrs` | array \| null | `null` | Optional CIDR allowlist for dashboard requests (e.g. `"192.168.1.0/24"`, `"10.0.0.0/8"`). Since 0.2.0 entries are validated at startup and an invalid entry refuses to start (fail closed); `null` disables the feature |

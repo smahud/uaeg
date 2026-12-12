@@ -24,6 +24,8 @@ on:
 
 permissions:
   contents: write
+  # R-08 (re-audit 2026-12-13): the release gate reads workflow runs/jobs.
+  actions: read
 
 jobs:
   release:
@@ -46,25 +48,20 @@ jobs:
               || { echo "::error::release public key ${k} missing"; exit 1; }
           done
 
-      - name: Verify the tagged commit passed CI on main
-        # Release gate (audit 2026-12-13, CI-5): a tag on an untested commit
-        # used to publish immediately - the workflow verified only the
-        # assets, never that the code had passed the test suite.
+      - name: Verify the tagged commit passed the COMPLETE required CI (exact SHA)
+        # Release gate (R-08, re-audit 2026-12-13): the old inline check
+        # counted successful check-runs and accepted when AT LEAST ONE
+        # existed - a single green job could authorize a release. The gate
+        # is now a strict, unit-tested verifier: the exact SHA must carry a
+        # completed, successful 'CI' workflow run in which EVERY required
+        # job (Python 3.11/3.12/3.13 matrix, os-support, shellcheck, lint,
+        # deps-audit, upgrade-contract, installer) is present and
+        # successful. Missing, failed, cancelled, in-progress or stale
+        # (different SHA) results are all rejected. See
+        # tests/test_unit_release_gate.py for the negative-test matrix.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ci_ok=0
-          runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
-                  --jq '[.check_runs[] | select(.conclusion == "success")] | length' 2>/dev/null || echo 0)"
-          if [ "$runs" != "0" ] && [ -n "$runs" ]; then
-            echo "found $runs successful check-run(s) on ${GITHUB_SHA}"
-            ci_ok=1
-          fi
-          if [ "$ci_ok" -eq 0 ]; then
-            echo "::error::the tagged commit ${GITHUB_SHA} has no successful CI check-runs."
-            echo "Push the commit to main first, wait for CI to pass, then tag."
-            exit 1
-          fi
+        run: python3 release/verify_release_gate.py "$GITHUB_REPOSITORY" "$GITHUB_SHA"
 
       - name: Verify the installer pins this tag's version
         run: |

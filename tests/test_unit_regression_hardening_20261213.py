@@ -700,10 +700,33 @@ async def test_c2_pty_terminate_bounded(job_env):
     from uaeg.executor.pty import SessionManager
 
     mgr = SessionManager(store, shell="/bin/sh", buffer_bytes=4096, max_sessions=4)
+    # C2 covers BOUNDED termination; the exit code can only be asserted
+    # once the child's natural completion is observed - close() sends
+    # SIGHUP immediately, and under load that can legitimately race (and
+    # kill) a child that has not finished yet (exit -SIGHUP = -1). So:
+    # (1) bounded-wait for the fast command to exit on its own, THEN close
+    #     and assert its true exit code 0 was recorded;
+    # (2) close a deliberately LIVE session and assert close() itself stays
+    #     within the termination bound (that is the actual C2 contract).
     info = mgr.open(command="echo done", key_id="k", key_name="n")
+    session = mgr.sessions[info["session_id"]]
+    deadline = time.monotonic() + 10
+    while not session.closed and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert session.closed, "echo done should exit on its own well within 10s"
     result = await mgr.close(info["session_id"])
     assert result["ok"] is True
     assert result["exit_code"] == 0
+
+    live_info = mgr.open(command="sleep 300", key_id="k", key_name="n")
+    started = time.monotonic()
+    live_result = await mgr.close(live_info["session_id"])
+    elapsed = time.monotonic() - started
+    assert live_result["ok"] is True
+    # SIGHUP -> bounded poll -> SIGKILL -> bounded final reap, all bounded
+    # (a plain blocking waitpid could pin a worker thread forever - C2).
+    assert elapsed < 10, f"close() on a live session took {elapsed:.1f}s"
+    assert live_result["exit_code"] in (-1, 137, None)
 
 
 # ======================================================================

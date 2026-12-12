@@ -72,3 +72,31 @@ regression test. Statuses: **Fixed** (fix + regression test in this program),
 | Let's Encrypt IP-certificate short-lived profile | **Deferred** | Requires real issuance/renewal validation against staging endpoints; deliberately not implemented (documented in SECURITY.md) rather than shipping an unverifiable renewal path. |
 | Windows support | **Preparation-only (unchanged)** | Per docs/WINDOWS_SUPPORT.md. |
 | Key rotation without revocation (any of 5 trusted keys signs) | **Accepted risk (documented)** | Rotation policy is operator-visible (BOOTSTRAP.md); enforcing single-key generations is a breaking protocol change. |
+
+---
+
+# Re-Audit Addendum — 2026-12-13 (second pass, production-readiness remediation)
+
+Register for the eight re-audited findings (R-01..R-08), the dependency
+vulnerabilities and the matrix test failure. Full detail, verification
+commands and evidence: `report/REMEDIATION_REAUDIT_2026-12-13.md`.
+
+| ID | Severity | Component | Root cause | Fix | Regression test | Status |
+|----|----------|-----------|------------|-----|-----------------|--------|
+| R-01 | P1 | TLS runtime validation | Self-signed validation ran only when files were MISSING; invalid pairs silently served | `ensure_self_signed` on EVERY startup; manual/certbot fail-closed (unparseable/expired) + SAN warning | `tests/test_unit_regression_hardening_20261213b.py::test_r01_*` (11) | Fixed |
+| R-01b | P2 | TLS rotation crash-safety | Two renames not atomic as a pair; no fsync; raw OSError leaked | Staged + fsynced rotation, `TlsProvisionError` contract, stale-tmp cleanup, self-healing validation | `test_r01b_interrupted_rotation_self_heals`, `test_r01b_staged_rotation_*` | Fixed |
+| R-02 | P1 | Installer hostname/cert consistency | Reconfigure with `--self-signed`, no host flags: cert minted for detected IP while config kept the old host | Keep the existing configured host for provisioning on upgrades; explicit flags still win | `tests/test_e2e_upgrade_hostname_consistency.py` (5) | Fixed |
+| R-03 | P1 | Doctor TLS false positive | `check("TLS certificate", True, …)` hardcoded when the file existed | Full validation via tlsutil: missing/unparseable/expired/mismatch/SAN/permissions all FAIL with remediation | `test_r03_doctor_*` (8) | Fixed |
+| R-04 | P2 | PTY pending input backlog | Data appended BEFORE the cap check → rejected writes still grew the queue | Cap enforced pre-mutation; `_pending_lock` serializes every mutation | `test_r04_*` (3) | Fixed |
+| R-05 | P1 | PID identity paths | Watcher polling liveness-only; legacy un-stamped rows signalled/reattached | Identity verified every poll; unproven ⇒ interrupted, never signalled; `reattach` refuses legacy rows | `test_r05_*` (4) | Fixed |
+| R-06 | P1 | Long-term retention | Startup-only retention; no job concurrency cap; no total storage ceiling | Hourly retention loop (cancellable, shutdown-safe) + `max_concurrent_jobs` + `max_total_job_bytes` + config validation | `test_r06_*` (6) | Fixed |
+| R-07 | P1 | Reserved internal env vars | Caller env applied AFTER `UAEG_JOB_OUTPUT_CAP` → limit override | `build_job_env`: caller values first, reserved names refused, internal settings last; PTY equivalent for `UAEG_SESSION_ID` | `test_r07_*` (4) | Fixed |
+| R-08 | P1 | Release gate correctness | Gate accepted ANY single successful check-run | `release/verify_release_gate.py`: complete required CI workflow, exact SHA, every required job successful; negative-test matrix in CI | `tests/test_unit_release_gate.py` (12) | Fixed |
+| D-01 | P0 | Dependency vulnerabilities | mcp 1.27.0 / starlette 0.50.0: 21 known CVEs (pip-audit) | Pins: mcp 1.30.0 + starlette 1.3.1 (all advisory fix versions; compatible) | `pip-audit` clean + full matrix suites green | Fixed |
+| T-01 | P2 | Flaky matrix test | `test_c2_pty_terminate_bounded` asserted a racy exit code — the cause of all three failing Python-matrix jobs in run 49012839878 | Deterministic: bounded-wait for natural exit then assert exit 0; live-close bounded-time case added (no weakened assertion) | rewritten `test_c2_pty_terminate_bounded` | Fixed |
+
+Re-audit statuses: FIXED AND TESTED for all of the above; no NOT
+REPRODUCIBLE, DEFERRED or BLOCKED items were introduced. The local
+docker-based OS-support variants and the 24h soak remain NOT EXECUTED
+locally (remote CI covers the containers); see the accepted-risk table
+above for the unchanged items.

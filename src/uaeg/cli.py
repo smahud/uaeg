@@ -462,6 +462,23 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if (listening and health) else 1
 
 
+def _tls_fix_hint(cfg) -> str:
+    """Actionable remediation per TLS mode (R-03: failures must say how to fix)."""
+    if cfg.tls.mode == "self-signed":
+        return (
+            "the server validates and ROTATES a broken self-signed pair at "
+            "startup - restart the service (sudo systemctl restart uaeg) or "
+            "re-run install.sh; verify public_host afterwards"
+        )
+    if cfg.tls.mode == "certbot":
+        return "run 'certbot renew' (or re-run install.sh --domain), then restart"
+    return (
+        "provide a valid, matching certificate pair (tls.cert/tls.key) "
+        "or re-run install.sh; a hostname mismatch means public_host must "
+        "match the certificate SAN"
+)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[str, bool, str]] = []
 
@@ -546,44 +563,96 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     check("health endpoint", bool(health),
           f"status={health.get('status') if health else 'unreachable'}")
 
-    # TLS certificate
+    # TLS certificate (R-03 re-audit 2026-12-13): the old check reported
+    # SUCCESS for any existing file - OpenSSL parse failures, expired,
+    # mismatched and wrong-SAN certificates all passed. A failed validation
+    # must NEVER be reported as successful: every outcome below is
+    # validated through the SAME tlsutil helpers the server uses at
+    # startup, and each failure carries actionable remediation.
     cert_path = None
+    key_path = None
     if cfg.tls.mode == "manual" and cfg.tls.cert:
         cert_path = cfg.tls.cert
+        key_path = cfg.tls.key
     elif cfg.tls.mode == "certbot":
         cert_path = f"/etc/letsencrypt/live/{cfg.public_host}/fullchain.pem"
+        key_path = f"/etc/letsencrypt/live/{cfg.public_host}/privkey.pem"
     else:
         cert_path = str(paths.tls_dir() / "self-signed.crt")
-    tls_detail = f"mode={cfg.tls.mode}"
-    if cert_path and os.path.isfile(cert_path):
-        import subprocess
+        key_path = str(paths.tls_dir() / "self-signed.key")
 
-        out = subprocess.run(
-            ["openssl", "x509", "-in", cert_path, "-noout", "-subject", "-enddate",
-             "-checkend", "2592000", "-ext", "subjectAltName"],
-            capture_output=True, text=True, timeout=10,
+    def _tls_fail(msg: str, fix: str) -> None:
+        check("TLS certificate", False, f"{msg} - fix: {fix}")
+
+    if not cert_path or not os.path.isfile(cert_path):
+        _tls_fail(
+            f"certificate file missing: {cert_path}",
+            "re-run install.sh (self-signed provisions it), or point tls.cert "
+            "at your certificate",
         )
-        subject = ""
-        expires = ""
-        san = ""
-        for line in out.stdout.splitlines():
-            if line.startswith("subject="):
-                subject = line.split("=", 1)[1]
-            elif line.startswith("notAfter="):
-                expires = line.split("=", 1)[1]
-            elif line.strip() and not line.startswith("X509v3"):
-                san = san or line.strip()
-        expiring = out.returncode != 0  # checkend: rc!=0 => expires within 30d
-        detail = f"{tls_detail}; {subject}; expires {expires}"
-        if san:
-            detail += f"; SAN {san}"
-        check("TLS certificate", True, detail)
-        if cfg.tls.mode == "self-signed":
-            print("        ! self-signed: hosted MCP clients will NOT trust this certificate")
-        if expiring:
-            print("        ! certificate expires within 30 days - renew it")
+    elif key_path and not os.path.isfile(key_path):
+        _tls_fail(
+            f"private key file missing: {key_path}",
+            "restore the key (re-run install.sh / certbot renew) and restart",
+        )
     else:
-        check("TLS certificate", False, f"missing: {cert_path}")
+        from . import tlsutil
+
+        try:
+            summary = tlsutil.certificate_summary(cert_path)
+        except tlsutil.TlsProvisionError as exc:
+            _tls_fail(
+                f"certificate cannot be parsed: {str(exc).splitlines()[0]}",
+                "the file is not a valid PEM certificate - replace it "
+                "(re-run install.sh for self-signed, or check tls.cert)",
+            )
+        else:
+            problems: list[str] = []
+            notes: list[str] = []
+            if key_path and os.path.isfile(key_path):
+                if not tlsutil.key_matches_cert(cert_path, key_path):
+                    problems.append("the private key does not match the certificate")
+            if not tlsutil.certificate_covers_host(summary, cfg.public_host):
+                problems.append(
+                    f"the certificate does not cover the configured host "
+                    f"{cfg.public_host!r} (SAN: "
+                    f"{', '.join(summary.get('san') or []) or 'none'})"
+                )
+            if tlsutil.expires_within(cert_path, 0):
+                problems.append(
+                    f"the certificate has EXPIRED "
+                    f"(notAfter={summary.get('not_after')})"
+                )
+            elif tlsutil.expires_within(cert_path, tlsutil.RENEWAL_WINDOW_DAYS * 86400):
+                notes.append(
+                    f"certificate expires within {tlsutil.RENEWAL_WINDOW_DAYS} "
+                    f"days (notAfter={summary.get('not_after')}) - renew it"
+                )
+            # Key file readable by others (invalid permissions).
+            if key_path and os.path.isfile(key_path):
+                mode = os.stat(key_path).st_mode & 0o777
+                if mode & 0o044:
+                    problems.append(
+                        f"private key is readable beyond its owner "
+                        f"(mode {oct(mode)[2:]}): {key_path}"
+                    )
+            subject = summary.get("subject", "?")
+            detail = (
+                f"mode={cfg.tls.mode}; {subject}; expires "
+                f"{summary.get('not_after')}; SAN "
+                f"{', '.join(summary.get('san') or []) or 'none'}"
+            )
+            if problems:
+                _tls_fail("; ".join(problems), _tls_fix_hint(cfg))
+            else:
+                check("TLS certificate", True, detail)
+                if cfg.tls.mode == "self-signed":
+                    print(
+                        "        ! self-signed: hosted MCP clients will NOT trust "
+                        "this certificate"
+                    )
+                for note in notes:
+                    print(f"        ! {note}")
 
     # execution context
     if os.geteuid() == 0:
