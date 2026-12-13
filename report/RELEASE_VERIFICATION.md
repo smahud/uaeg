@@ -40,7 +40,7 @@ git push origin main --tags
 
 | Requirement | Status |
 |---|---|
-| Full CI workflow green on the exact release SHA | PENDING the push of the final SHA (CI runs on push; verify via the run URL after push) |
+| Full CI workflow green on the exact release SHA | **VERIFIED** on the remediation SHA `2ecdc46`: run 49084335649, 12/12 required jobs success (https://github.com/smahud/uaeg/actions/runs/49084335649); the release tag commit re-verifies through the exact-SHA gate at publication time |
 | Authoritative latest-run semantics | implemented + negative-tested |
 | All required artifacts present (installer suite, manifest+sig, source archive, SBOM+sidecars) | producers verified; publication by workflow |
 | Checksums + manifest signature verified | enforced by `release/verify_release.py` + the new P1-1 step |

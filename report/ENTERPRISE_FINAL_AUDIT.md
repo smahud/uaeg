@@ -47,7 +47,7 @@ No P0/P1 remain. Fail-closed behavior verified across: auth DB failure (401), pa
 | Upgrade contract suite | 292 | PASS (`report/evidence/enterprise-20261213/suite_summaries.txt`) |
 | OpenRC updater suite (new) | 13 | PASS |
 | OS support suite | 56 | PASS |
-| Baseline unit/e2e suites | 444 | PASS locally (authoritative run: CI on the pushed SHA) |
+| Baseline unit/e2e suites | 444 | PASS locally + **CI 12/12 required jobs green on `2ecdc46`** (run 49084335649) |
 | New regression tests (3 files) | 49 | PASS |
 | ShellCheck (error severity, 4 scripts) | — | PASS |
 | Ruff (pyflakes-class) | — | PASS |
