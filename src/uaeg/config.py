@@ -81,6 +81,18 @@ class ExecConfig:
     job_retention_days: int = 14
     job_retention_count: int = 400
     max_total_job_bytes: int = 4_294_967_296  # 4 GiB total job artifact storage
+    #: P2-3 (enterprise re-audit 2026-12-13): PTY sessions abandoned by
+    #: their agent (opened, never closed) previously consumed a live-session
+    #: slot FOREVER - 16 abandoned shells exhaust max_sessions for every
+    #: key until a service restart. The hourly retention pass now closes
+    #: sessions idle beyond this many seconds (0 disables the sweep).
+    #: Backward compatible: older configs without the field get the default.
+    session_idle_timeout_s: int = 86_400  # 24 h
+    #: P3-1 (enterprise re-audit 2026-12-13): finalized jobs/sessions DB
+    #: rows were never pruned (only their artifacts were), growing the
+    #: database monotonically. Rows in a final state older than this many
+    #: days are deleted by the hourly pass (0 disables row pruning).
+    row_retention_days: int = 90
     restricted_paths: list[str] = field(default_factory=list)
 
 
@@ -253,6 +265,13 @@ class Config:
             raise ConfigError(
                 "exec.max_total_job_bytes must be at least 1048576 (1 MiB)"
             )
+        # P2-3/P3-1 (enterprise re-audit 2026-12-13): sane bounds for the
+        # new retention sweeps so a typo'd config cannot disable them
+        # silently or close every session instantly.
+        if self.exec.session_idle_timeout_s < 0:
+            raise ConfigError("exec.session_idle_timeout_s must be >= 0 (0 = disabled)")
+        if self.exec.row_retention_days < 0:
+            raise ConfigError("exec.row_retention_days must be >= 0 (0 = disabled)")
         # C8 (audit 2026-12-12): a missing exec.shell is the first breakage
         # on distributions without bash (Alpine ships BusyBox ash; /bin/bash
         # only exists after `apk add bash`). Warn loudly at validation time

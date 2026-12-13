@@ -13,6 +13,15 @@ those tools' own documented codes (0 ok, 1 error, 2 rolled back,
 automation can rely on one vocabulary per layer, and this module's codes
 cover the CLI-level failures (missing bootstrap, invalid arguments,
 permission and database problems).
+
+Documented exception (F5, enterprise re-audit 2026-12-13): ``uaeg
+rollback --backup`` remaps the delegated exit 1 to EXIT_RECOVERY (10) so a
+failed RESTORE is distinguishable from a failed UPDATE in automation; all
+other delegated codes propagate unchanged. ``uaeg service status`` exits 0
+on every reported service STATE (active/inactive/stopped/failed) on both
+init systems - non-zero only when the service manager itself could not be
+queried (F1/F3); state-aware monitoring should use ``uaeg status`` or
+``uaeg doctor`` which exit 1 when the listeners/health check fail.
 """
 
 from __future__ import annotations

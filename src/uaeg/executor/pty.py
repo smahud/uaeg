@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 import warnings
+from pathlib import Path
 from typing import Any
 
 from .. import security as _security
@@ -41,6 +42,29 @@ from ..db import Store
 log = logging.getLogger("uaeg.pty")
 
 _READ_CHUNK = 65536
+
+
+def _proc_start_time(pid: int | None) -> int | None:
+    """Kernel start time (clock ticks) of a live process, or None.
+
+    P1-1 (enterprise re-audit 2026-12-13): mirrors executor.jobs so the PTY
+    layer can stamp and later prove process identity ((boot_id, pid,
+    starttime) is unique per process incarnation; liveness alone is
+    untrustworthy because pids recycle within the same boot).
+    """
+    if not pid:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as fh:
+            stat = fh.read()
+        tail = stat.rsplit(")", 1)
+        if len(tail) != 2:
+            return None
+        fields = tail[1].split()
+        return int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
 
 # Grace window during which a session whose process has EXITED stays readable
 # (final output chunk + exit code) before it is dropped for good. Without it
@@ -320,19 +344,32 @@ class SessionManager:
         loop = self._loop or asyncio.get_running_loop()
         self._loop = loop
 
-        master_fd, slave_fd = pty.openpty()
-        winsize = struct.pack("HHHH", rows, cols, 0, 0)
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
-        os.set_inheritable(master_fd, False)
-        # B-1: never let a write to the master block the event loop. A session
-        # whose foreground process is suspended (agent sends Ctrl-Z) stops
-        # draining its tty; with a blocking master, os.write would freeze the
-        # whole service. Non-blocking + a write drain keeps the loop live.
-        fcntl.fcntl(
-            master_fd,
-            fcntl.F_SETFL,
-            fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK,
-        )
+        # P3-6 (enterprise re-audit 2026-12-13): an exception between
+        # openpty() and fork() (ioctl/set_inheritable/fcntl failure) used
+        # to leak BOTH descriptors; close them on any early failure.
+        master_fd = slave_fd = None
+        try:
+            master_fd, slave_fd = pty.openpty()
+            winsize = struct.pack("HHHH", rows, cols, 0, 0)
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+            os.set_inheritable(master_fd, False)
+            # B-1: never let a write to the master block the event loop. A session
+            # whose foreground process is suspended (agent sends Ctrl-Z) stops
+            # draining its tty; with a blocking master, os.write would freeze the
+            # whole service. Non-blocking + a write drain keeps the loop live.
+            fcntl.fcntl(
+                master_fd,
+                fcntl.F_SETFL,
+                fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK,
+            )
+        except BaseException:
+            for leaky in (master_fd, slave_fd):
+                if leaky is not None:
+                    try:
+                        os.close(leaky)
+                    except OSError:
+                        pass
+            raise
 
         # fork+immediate-exec is the standard PTY pattern (same as pexpect /
         # subprocess with preexec_fn). The child only calls raw syscalls before
@@ -370,6 +407,14 @@ class SessionManager:
             key_id=key_id,
         )
         self.sessions[session_id] = session
+
+        # P1-1 (enterprise re-audit 2026-12-13): stamp (boot_id, pid start
+        # time) next to the session exactly like the job shim does, so the
+        # CLI containment path can PROVE the pid still belongs to this
+        # session before signalling it (pid recycling within the same boot
+        # made liveness alone untrustworthy). Best-effort: without /proc
+        # the stamps are simply absent and containment stays conservative.
+        self._write_identity_stamps(session_id, pid)
 
         loop.add_reader(master_fd, self._on_readable, session)
         session._reaper = loop.create_task(
@@ -442,6 +487,107 @@ class SessionManager:
         }
 
     # ------------------------------------------------------------------
+    def _stamp_dir(self, session_id: str) -> Path:
+        from .. import paths
+
+        return paths.sessions_dir() / session_id
+
+    def _write_identity_stamps(self, session_id: str, pid: int) -> None:
+        """Best-effort (boot_id, pid_start) stamps for CLI containment."""
+        try:
+            d = self._stamp_dir(session_id)
+            d.mkdir(parents=True, exist_ok=True)
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+                (d / "boot_id").write_text(fh.read().strip() + "\n", encoding="ascii")
+            start = _proc_start_time(pid)
+            if start is not None:
+                (d / "pid_start").write_text(f"{start}\n", encoding="ascii")
+        except (OSError, ValueError):
+            pass
+
+    def _remove_identity_stamps(self, session_id: str) -> None:
+        """Best-effort stamp cleanup once the session is finalized."""
+        import shutil as _shutil
+
+        try:
+            _shutil.rmtree(self._stamp_dir(session_id), ignore_errors=True)
+        except OSError:
+            pass
+
+    def identity_proven(self, session_id: str, pid: int | None) -> bool:
+        """True when the persisted (boot_id, pid_start) stamps prove the
+        pid still belongs to this session's process (P1-1). Strict: an
+        unprovable identity (missing stamps, different boot, recycled pid)
+        is NEVER treated as proven."""
+        if not pid:
+            return False
+        try:
+            stamped_boot = (self._stamp_dir(session_id) / "boot_id").read_text(
+                encoding="ascii"
+            ).strip()
+        except OSError:
+            stamped_boot = ""
+        if not stamped_boot:
+            return False
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+                current_boot = fh.read().strip()
+        except OSError:
+            return False
+        if stamped_boot != current_boot:
+            return False  # different kernel boot: the pid was recycled
+        try:
+            expected = int(
+                (self._stamp_dir(session_id) / "pid_start").read_text(encoding="ascii").strip()
+            )
+        except (OSError, ValueError):
+            return False
+        return _proc_start_time(pid) == expected
+
+    def close_idle_sessions(self, max_idle_s: float) -> int:
+        """P2-3: close live sessions idle beyond ``max_idle_s`` seconds.
+
+        Abandoned interactive shells previously consumed a live-session
+        slot forever (16 of them exhaust max_sessions for every key until a
+        service restart). The hourly retention pass calls this; sessions
+        the agent is actively using (recent reads/writes) are never touched.
+
+        Thread-safe by design: the retention pass may run on a worker
+        thread (asyncio.to_thread), so the actual close() is scheduled back
+        onto the manager's event loop via call_soon_threadsafe. Returns the
+        number of sessions scheduled for close.
+        """
+        if max_idle_s <= 0:
+            return 0
+        now = time.monotonic()
+        closed = 0
+        loop = self._loop
+        for session in list(self.sessions.values()):
+            if session.closed:
+                continue
+            if now - (session.last_activity or 0) < max_idle_s:
+                continue
+
+            def _schedule_close(sid: str = session.session_id) -> None:
+                try:
+                    asyncio.ensure_future(self.close(sid))
+                except (RuntimeError, SessionError):
+                    pass  # loop closed concurrently - next pass retries
+
+            try:
+                if loop is not None and loop.is_running():
+                    loop.call_soon_threadsafe(_schedule_close)
+                else:
+                    _schedule_close()
+                closed += 1
+                log.warning(
+                    "session %s idle for %.0f s (limit %d s) - closing",
+                    session.session_id[:12], now - session.last_activity, max_idle_s,
+                )
+            except RuntimeError:
+                continue
+        return closed
+
     def get(
         self, session_id: str, owner_key_id: str | None = None
     ) -> TerminalSession:
@@ -466,8 +612,12 @@ class SessionManager:
             and session.key_id is not None
             and session.key_id != owner_key_id
         ):
+            # P3-4 (enterprise re-audit 2026-12-13): same message as an
+            # unknown session - a probing key must not learn whether the
+            # session_id exists (defense in depth; ids are unguessable).
             raise SessionError(
-                f"session {session_id} belongs to a different agent key"
+                f"unknown or expired session_id: {session_id}; list live "
+                "sessions with shell_sessions()"
             )
         if session.closed:
             age = time.monotonic() - (session.closed_at or time.monotonic())
@@ -741,6 +891,9 @@ class SessionManager:
             _close_fd()
 
         self.store.update_session(session.session_id, status="closed", closed=True)
+        # P1-1: the identity stamps are only needed while the process may
+        # still be signalled; the session is finalized now.
+        self._remove_identity_stamps(session.session_id)
         # v0.3.4: the closed session STAYS in self.sessions for a grace
         # window so the agent can read the final output chunk and the exit
         # code. Drop it after the window (on-loop timer when possible; get()
@@ -810,6 +963,20 @@ class SessionManager:
             log.warning(
                 "%d session(s) from a previous server run marked interrupted", count
             )
+        # P1-1: sweep identity-stamp dirs left behind by an unclean shutdown
+        # (the sessions they describe are all finalized now).
+        try:
+            import shutil as _shutil
+
+            from .. import paths as _paths
+
+            stamps_root = _paths.sessions_dir()
+            if stamps_root.is_dir():
+                for entry in stamps_root.iterdir():
+                    if entry.is_dir():
+                        _shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
         return count
 
     async def shutdown(self) -> None:

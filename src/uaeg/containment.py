@@ -22,11 +22,76 @@ import os
 import signal
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .db import Store
 
 log = logging.getLogger("uaeg.containment")
+
+
+def _boot_id() -> str:
+    """The current kernel boot id, or '' when /proc is unavailable."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _proc_start_time(pid: int | None) -> int | None:
+    """Kernel start time (clock ticks) of a live process, or None
+    (mirrors executor.jobs._proc_start_time)."""
+    if not pid:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as fh:
+            stat = fh.read()
+        tail = stat.rsplit(")", 1)
+        if len(tail) != 2:
+            return None
+        fields = tail[1].split()
+        return int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _read_stamp(stamp_dir: Path, name: str) -> str | None:
+    try:
+        return (stamp_dir / name).read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return None
+
+
+def _identity_proven(stamp_dir: Path, pid: int | None) -> bool:
+    """P1-1 (enterprise re-audit 2026-12-13): prove that the persisted pid
+    still refers to the process UAEG spawned BEFORE signalling it.
+
+    The in-server managers have enforced this since C3/R-05 ((boot_id,
+    pid, /proc starttime) identity proofs, 'an unprovable pid is NEVER
+    signalled'); the CLI containment path used to signal any pid whose row
+    merely postdated the current boot - a same-boot pid recycling (server
+    crash, unreaped shim, recycled pid) made `uaeg keys revoke` kill an
+    UNRELATED, possibly root-owned process group.
+
+    Strict, mirroring the in-server rule: missing stamps (legacy rows,
+    pre-stamping installs), a boot-id mismatch or a starttime mismatch all
+    count as UNPROVEN -> the row is reconciled without signalling.
+    """
+    if not pid:
+        return False
+    stamped_boot = _read_stamp(stamp_dir, "boot_id") or ""
+    current_boot = _boot_id()
+    if stamped_boot and current_boot and stamped_boot != current_boot:
+        return False  # different kernel boot: the pid was recycled
+    expected_start = _read_stamp(stamp_dir, "pid_start")
+    if expected_start is None:
+        return False  # unstamped (legacy) - identity cannot be established
+    try:
+        expected = int(expected_start)
+    except ValueError:
+        return False
+    return _proc_start_time(pid) == expected
 
 
 def _boot_time() -> float | None:
@@ -54,6 +119,12 @@ def _row_predates_current_boot(row: dict[str, Any]) -> bool:
     closed/interrupted instead (the server's own startup reconciliation
     would reach the same state). When /proc is unavailable (or the row
     carries no timestamp) the legacy behaviour is kept.
+
+    P1-1 (enterprise re-audit 2026-12-13): this timestamp heuristic is no
+    longer the operative guard - `_identity_proven` (boot_id + pid start
+    time stamps, mirroring the in-server C3/R-05 rule) is. The helper is
+    retained as a secondary diagnostic and for the v1.1.0 regression
+    suite (tests/test_unit_regression_v110.py) that locks the C2 contract.
     """
     btime = _boot_time()
     if btime is None:
@@ -120,6 +191,18 @@ def key_resources(store: Store, key_id: str) -> dict[str, list[dict[str, Any]]]:
     return {"sessions": sessions, "jobs": jobs}
 
 
+def _job_stamp_dir(job_id: str) -> Path:
+    from . import paths
+
+    return paths.jobs_dir() / job_id
+
+
+def _session_stamp_dir(session_id: str) -> Path:
+    from . import paths
+
+    return paths.sessions_dir() / session_id
+
+
 def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
     """Out-of-server containment (CLI path): signal the process groups of
     every live session/job owned by the key and persist final statuses.
@@ -127,6 +210,12 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
     Safe to run while the UAEG server is up: the server's own reapers notice
     the dying processes and update state consistently; the watcher for a job
     marked 'cancelled' here stops immediately (final state).
+
+    P1-1 (enterprise re-audit 2026-12-13): a pid is only signalled when its
+    persisted (boot_id, pid_start) stamps PROVE it still belongs to the
+    recorded process. Unprovable identities (legacy rows without stamps,
+    cross-boot rows, recycled pids) are reconciled WITHOUT signalling -
+    mirroring the in-server rule that an unprovable pid is never trusted.
     """
     res = key_resources(store, key_id)
     terminated_sessions = 0
@@ -134,12 +223,12 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
 
     for session in res["sessions"]:
         pid = session.get("pid")
-        if _row_predates_current_boot(session):
-            # C2: stale row from a previous boot - never signal a recycled
-            # PID; just reconcile the status.
+        proven = _identity_proven(_session_stamp_dir(session["session_id"]), pid)
+        if not proven:
+            # stale or unprovable row - never signal a possibly-recycled pid
             log.warning(
-                "containment: session %s predates the current boot - "
-                "marking closed WITHOUT signalling pid %s (pid recycling)",
+                "containment: session %s identity unproven (pid %s) - "
+                "marking closed WITHOUT signalling (pid recycling guard)",
                 session.get("session_id"), pid,
             )
             store.update_session(session["session_id"], status="closed", closed=True)
@@ -169,12 +258,11 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
         # the kill into 'interrupted'.
         store.update_job(job_id, "cancelled", exit_code=None, finished=True)
         pid = job.get("pid")
-        if _row_predates_current_boot(job):
-            # C2: stale row from a previous boot - never signal a recycled
-            # PID (see _row_predates_current_boot).
+        if not _identity_proven(_job_stamp_dir(job_id), pid):
+            # stale or unprovable row - never signal a possibly-recycled pid
             log.warning(
-                "containment: job %s predates the current boot - "
-                "status set to cancelled WITHOUT signalling pid %s (pid recycling)",
+                "containment: job %s identity unproven (pid %s) - status "
+                "set to cancelled WITHOUT signalling (pid recycling guard)",
                 job_id, pid,
             )
             terminated_jobs += 1
@@ -206,11 +294,11 @@ def cancel_job_standalone(store: Store, job_id: str) -> dict[str, Any] | None:
         return job
     store.update_job(job_id, "cancelled", exit_code=None, finished=True)
     pid = job.get("pid")
-    if _row_predates_current_boot(job):
-        # C2: stale row from a previous boot - never signal a recycled PID.
+    if not _identity_proven(_job_stamp_dir(job_id), pid):
+        # stale or unprovable row - never signal a possibly-recycled pid
         log.warning(
-            "containment: job %s predates the current boot - status set to "
-            "cancelled WITHOUT signalling pid %s (pid recycling)",
+            "containment: job %s identity unproven (pid %s) - status set to "
+            "cancelled WITHOUT signalling (pid recycling guard)",
             job_id, pid,
         )
         return store.get_job(job_id) or job
@@ -245,11 +333,11 @@ def kill_session_standalone(store: Store, session_id: str) -> dict[str, Any] | N
     if session["status"] != "open":
         return session
     pid = session.get("pid")
-    if _row_predates_current_boot(session):
-        # C2: stale row from a previous boot - never signal a recycled PID.
+    if not _identity_proven(_session_stamp_dir(session_id), pid):
+        # stale or unprovable row - never signal a possibly-recycled pid
         log.warning(
-            "containment: session %s predates the current boot - status set "
-            "to closed WITHOUT signalling pid %s (pid recycling)",
+            "containment: session %s identity unproven (pid %s) - status set "
+            "to closed WITHOUT signalling (pid recycling guard)",
             session_id, pid,
         )
         store.update_session(session_id, status="closed", closed=True)

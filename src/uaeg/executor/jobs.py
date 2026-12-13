@@ -526,7 +526,11 @@ class JobManager:
             and job.get("key_id") is not None
             and job.get("key_id") != owner_key_id
         ):
-            raise JobError(f"job {job_id} belongs to a different agent key")
+            # P3-4 (enterprise re-audit 2026-12-13): return the SAME message
+            # as an unknown job - a probing key must not learn whether a
+            # job_id exists at all (ids are unguessable uuid4, so this is
+            # defense in depth, not a leak fix).
+            raise JobError(f"unknown job_id: {job_id}")
         return job
 
     def status(
@@ -785,11 +789,13 @@ class JobManager:
             return None
 
     def _job_identity_proven(self, job: dict[str, Any], job_id: str) -> bool:
-        """C3: prove (boot_id, pid, start time) all refer to OUR shim.
+        """C3/R-05: prove (boot_id, pid, start time) all refer to OUR shim.
 
         A pid is only signalled when the stamped boot id matches the current
-        boot AND the live process's start time matches the stamped one (or
-        the row predates stamping and cannot be disproven).
+        boot AND the live process's start time matches the stamped one.
+        STRICT (R-05): an unstamped/legacy row or any mismatch is UNPROVEN
+        and is never signalled or re-attached - there is no lenient
+        "cannot be disproven" fallback.
         """
         pid = job.get("pid")
         if not pid:

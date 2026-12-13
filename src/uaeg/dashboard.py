@@ -738,11 +738,68 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
 
     app = Starlette(routes=routes)
     # Wrap explicitly so the order is unambiguous: CIDR allowlist (outermost,
-    # fail-closed network gate) -> login/session enforcement -> routes.
+    # fail-closed network gate) -> login/session enforcement -> security
+    # response headers -> routes.
     app = _DashAuthMiddleware(app, auth)
+    app = _SecurityHeadersMiddleware(app)
     if allowed_cidrs:
         app = _ClientCheckMiddleware(app, peer_allowed=_peer_allowed)
     return app
+
+
+class _SecurityHeadersMiddleware:
+    """Browser hardening headers on EVERY dashboard response (P2-1,
+    enterprise re-audit 2026-12-13).
+
+    The operator dashboard of a root-execution gateway is the highest-value
+    browser surface UAEG has; it previously shipped without any of the
+    standard defenses:
+
+    - ``X-Content-Type-Options: nosniff`` - stops MIME-sniffing against the
+      inline SVG favicon / JSON endpoints.
+    - ``X-Frame-Options: DENY`` + ``Content-Security-Policy frame-ancestors
+      'none'`` - the dashboard cannot be embedded in a third-party page
+      (read-only clickjacking / UI redressing).
+    - ``Referrer-Policy: no-referrer`` - the dashboard URL (which can carry
+      an internal host:port) never leaks to linked third-party resources.
+    - ``Cache-Control: no-store`` - API responses (session/CSRF tokens in
+      ``/api/whoami``, freshly minted agent key secrets in create/rotate)
+      must never persist in heuristic browser or intermediary caches.
+      Already set explicitly on the SPA/login HTML; this enforces it for
+      every other endpoint as defense in depth.
+    """
+
+    _HEADERS = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; "
+                                     b"style-src 'unsafe-inline'; script-src 'unsafe-inline'"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"cache-control", b"no-store"),
+    )
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {name.lower() for name, _ in headers}
+                for name, value in self._HEADERS:
+                    # Never clobber an endpoint's own explicit header (the
+                    # HTML routes already set no-store themselves).
+                    if name not in present:
+                        headers.append((name, value))
+                message = dict(message)
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def _key_public(key: dict[str, Any]) -> dict[str, Any]:

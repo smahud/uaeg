@@ -363,16 +363,21 @@ def _service_state() -> str:
     import subprocess
 
     init = _detect_init_system()
+    # F7 (enterprise re-audit 2026-12-13): honor the custom service name on
+    # every query path - `uaeg service` already did; `uaeg status` and
+    # `uaeg doctor` used to hardcode 'uaeg' and report a custom-named unit
+    # (updater --service-name) as stopped.
+    service = os.environ.get("UAEG_SERVICE_NAME", "uaeg")
     try:
         if init == "systemd":
             out = subprocess.run(
-                ["systemctl", "is-active", "uaeg"],
+                ["systemctl", "is-active", service],
                 capture_output=True, text=True, timeout=5,
             )
             return out.stdout.strip() or "unknown"
         if init == "openrc":
             out = subprocess.run(
-                ["rc-service", "uaeg", "status"],
+                ["rc-service", service, "status"],
                 capture_output=True, text=True, timeout=5,
             )
             text = (out.stdout + out.stderr).strip()
@@ -457,15 +462,23 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print("  health       : unreachable")
     if paths.database_path().exists():
-        store = _store()
-        s = store.summary()
-        print(
-            f"  keys         : {s['keys_active']} active, {s['keys_revoked']} revoked"
-        )
-        print(
-            f"  jobs/sessions: {s['jobs_running']} running jobs, {s['sessions_open']} open sessions"
-        )
-        store.close()
+        # F9 (enterprise re-audit 2026-12-13): a corrupt database must not
+        # crash the status command with a raw traceback - the rest of the
+        # snapshot is still useful to an operator during an incident.
+        try:
+            store = _store()
+            try:
+                s = store.summary()
+                print(
+                    f"  keys         : {s['keys_active']} active, {s['keys_revoked']} revoked"
+                )
+                print(
+                    f"  jobs/sessions: {s['jobs_running']} running jobs, {s['sessions_open']} open sessions"
+                )
+            finally:
+                store.close()
+        except Exception:  # noqa: BLE001 - status must never crash
+            print(f"  database     : unreadable ({paths.database_path()}) - see 'uaeg doctor'")
     else:
         print(f"  database     : not initialized ({paths.database_path()})")
     print(f"  MCP URL      : {cfg.mcp_url()}")
@@ -1095,7 +1108,8 @@ def build_parser() -> argparse.ArgumentParser:
             "side effects   : a new key authenticates IMMEDIATELY against /mcp;\n"
             "                 'restricted' paths are ADVISORY rules, not isolation\n"
             "permissions     : root (writes the database)\n"
-            "exit codes     : 0 created | 2 config missing (key still created)\n"
+            "exit codes     : 0 (a missing/unreadable config only degrades the\n"
+            "                 printed MCP endpoint URL - the key is still created)\n"
             "example        : sudo uaeg generate --name \"Claude\"\n"
             "connection     : Authorization: Bearer <secret> against\n"
             "                 https://<host>:3902/mcp (uaeg status prints the URL)\n"
@@ -1203,6 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
             "preconditions : none (works even when the service is down)\n"
             "side effects  : none (read-only; probes the health endpoint)\n"
             "exit codes    : 0 listeners listening + health ok | 1 otherwise\n"
+            "               | 2 configuration unreadable\n"
             "examples      : uaeg status\n"
             "machine form  : uaeg doctor --json (structured diagnostics)"
         ),
@@ -1402,10 +1417,12 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "syntax       : uaeg rollback [--backup ID] [--yes]\n"
             "flags        : --backup ID  restore that recovery point (without\n"
-            "                            it: LIST the points, read-only)\n"
+            "                            it: LIST the points, read-only; a bare\n"
+            "                            'uaeg rollback' never restores)\n"
             "               --yes       skip the final confirmation (dangerous)\n"
-            "defaults     : latest recovery point when --backup is given without\n"
-            "               --dry-run... restore semantics follow the updater\n"
+            "defaults     : none - restoring always names an explicit backup id\n"
+            "               (the updater's own 'latest' shorthand is NOT exposed\n"
+            "               here; pick an id from the listing)\n"
             "preconditions: existing recovery points (created by every verified\n"
             "               upgrade); root for restoring\n"
             "side effects : LIST = none; RESTORE = data + configuration replaced\n"

@@ -227,8 +227,8 @@ def cmd_rollback(args) -> int:
         print("restore one (DESTRUCTIVE - replaces data & configuration with the")
         print("pre-upgrade state; the updater asks for confirmation):")
         print(f"  sudo uaeg rollback --backup {points[0]['backup']}")
-        print("the latest recovery point without naming it:")
-        print("  sudo uaeg rollback")
+        print("restoring always names an explicit backup id - a bare")
+        print("'uaeg rollback' only lists (this output) and restores nothing")
         return EXIT_OK
 
     forwarded = ["--rollback", "--backup", args.backup]
@@ -238,7 +238,10 @@ def cmd_rollback(args) -> int:
     print("verified bootstrap (data & configuration are replaced with the")
     print("pre-upgrade state - the updater asks for final confirmation)")
     rc = _run_bootstrap(forwarded)
-    if rc not in (0,):
+    # The "backup remains on disk" note is only truthful when a restore was
+    # actually attempted: exit 4 means the bootstrap itself was missing and
+    # nothing ran (F5, CLI audit 2026-12-13).
+    if rc not in (0, EXIT_MISSING_DEP):
         print(
             "note: if the restore failed, the full backup remains stored under "
             f"{_backups_root()} (evidence + manual recovery)",
@@ -325,18 +328,10 @@ def _service_action(action: str) -> int:
     joined = " ".join(cmd)
     print(f"uaeg service {action} ({_INIT_HELP[init]}): {joined}")
     rc = run(cmd)
-    if action == "status" and init == "systemd":
-        # is-active prints 'active'/'inactive' - enrich with the enablement.
-        try:
-            enabled = subprocess.run(
-                ["systemctl", "is-enabled", service],
-                capture_output=True, text=True, timeout=10,
-            )
-            state = enabled.stdout.strip()
-            if state:
-                print(f"  boot enablement: {state}")
-        except (subprocess.SubprocessError, OSError):
-            pass
+    # NOTE: 'status' never reaches this point - cmd_service() routes the
+    # read-only status query through its own state-normalizing branch on
+    # BOTH init systems (F1, enterprise re-audit 2026-12-13); the previous
+    # systemd-only enrichment block here was unreachable dead code (F8).
     if rc != 0:
         # run() already reported the precise cause (missing tool or
         # timeout); the exit code it chose is final - a missing systemctl is
@@ -357,27 +352,79 @@ def _detect_init_system() -> str:
     return "none"
 
 
+def _openrc_service_state(service: str) -> tuple[str, subprocess.CompletedProcess | None]:
+    """Normalize OpenRC's rc-service status output into a uaeg state.
+
+    F1 (enterprise re-audit 2026-12-13): rc-service exits 3 for a merely
+    STOPPED service and non-zero for crashed ones - a STATE, not a tool
+    failure. Returning the mapped state lets `uaeg service status` behave
+    identically on Alpine and on systemd hosts (exit 0, the state printed).
+    Returns (state, completed_process); state 'unknown' with proc None when
+    the tool itself could not be executed.
+    """
+    try:
+        proc = subprocess.run(
+            ["rc-service", service, "status"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except FileNotFoundError:
+        return "unknown (rc-service not found)", None
+    except subprocess.TimeoutExpired:
+        return "unknown (rc-service timed out)", None
+    text = (proc.stdout + proc.stderr).strip()
+    if proc.returncode == 0:
+        return "active" if "stopped" not in text.lower() else "stopped", proc
+    lowered = text.lower()
+    if "stopped" in lowered:
+        return "stopped", proc
+    if "crashed" in lowered:
+        return "crashed", proc
+    if "not exist" in lowered or "unknown" in lowered:
+        return "unregistered", proc
+    if text:
+        return text.splitlines()[0], proc
+    return "stopped", proc
+
+
 def cmd_service(args) -> int:
     action = args.service_action
     if action == "status":
         # Read-only status never fails the command hard when the service is
-        # merely inactive: report it, exit with EXIT_SERVICE only when the
-        # manager itself failed. systemctl is-active exits non-zero for
-        # 'inactive' - normalize the common states.
+        # merely inactive: report it, exit non-zero only when the manager
+        # itself could not be queried. Both init systems normalize their
+        # tool's non-zero 'inactive/stopped' exits into a printed STATE
+        # (F1/F3, enterprise re-audit 2026-12-13: the OpenRC branch used to
+        # delegate to the raw rc-service exit code, reporting a healthy
+        # stopped service as an execution failure on Alpine while systemd
+        # hosts exited 0 for the same state).
         init = _detect_init_system()
+        service = os.environ.get("UAEG_SERVICE_NAME", "uaeg")
         if init == "systemd":
             try:
                 proc = subprocess.run(
-                    ["systemctl", "is-active", os.environ.get("UAEG_SERVICE_NAME", "uaeg")],
+                    ["systemctl", "is-active", service],
                     capture_output=True, text=True, timeout=10,
                 )
                 state = proc.stdout.strip() or "unknown"
-            except (subprocess.SubprocessError, OSError) as exc:
+            except FileNotFoundError:
+                # F4: a missing systemctl is a MISSING DEPENDENCY, not a
+                # service failure - the module's own rule for every other
+                # action must hold for the status query too.
+                print(
+                    "error: required tool not found: systemctl "
+                    "(systemd detected on this host)",
+                    file=sys.stderr,
+                )
+                return EXIT_MISSING_DEP
+            except subprocess.TimeoutExpired:
+                print("error: systemctl is-active timed out", file=sys.stderr)
+                return EXIT_SERVICE
+            except subprocess.SubprocessError as exc:
                 print(f"error: cannot query the service state: {exc}", file=sys.stderr)
                 return EXIT_SERVICE
             try:
                 enabled = subprocess.run(
-                    ["systemctl", "is-enabled", os.environ.get("UAEG_SERVICE_NAME", "uaeg")],
+                    ["systemctl", "is-enabled", service],
                     capture_output=True, text=True, timeout=10,
                 )
                 enabled_state = enabled.stdout.strip() or "unknown"
@@ -389,7 +436,36 @@ def cmd_service(args) -> int:
             print(f"  init     : {init}")
             return EXIT_OK
         if init == "openrc":
-            return _service_action("status")
+            state, proc = _openrc_service_state(service)
+            if proc is None and "not found" in state:
+                print(
+                    "error: required tool not found: rc-service "
+                    "(OpenRC detected on this host)",
+                    file=sys.stderr,
+                )
+                return EXIT_MISSING_DEP
+            # Boot enablement parity with the systemd branch (rc-update).
+            enabled_state = "unknown"
+            try:
+                enabled = subprocess.run(
+                    ["rc-update", "show", "default"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                for line in (enabled.stdout or "").splitlines():
+                    parts = line.split()
+                    if parts and parts[0] == service:
+                        enabled_state = "enabled"
+                        break
+                else:
+                    if (enabled.returncode) == 0:
+                        enabled_state = "disabled"
+            except (subprocess.SubprocessError, OSError):
+                pass
+            print(f"uaeg service status ({_INIT_HELP[init]}):")
+            print(f"  active   : {state}")
+            print(f"  boot     : {enabled_state}")
+            print(f"  init     : {init}")
+            return EXIT_OK
         print(
             "error: no supported init system (systemd/OpenRC) on this host",
             file=sys.stderr,

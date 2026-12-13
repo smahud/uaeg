@@ -52,10 +52,19 @@ RETENTION_INTERVAL_S = 3600.0
 
 def run_retention_pass(runtime: Runtime) -> dict[str, int]:
     """One bounded retention pass: audit-log trim + job-artifact cleanup
-    + disk-space guard. Safe to run at any time: running jobs and their
+    + finalized-row pruning + idle-session sweep + TLS expiry check +
+    disk-space guard. Safe to run at any time: running jobs and their
     output are never touched. Errors are logged, never fatal (the server
     keeps serving); the pass is also invoked from the periodic loop and
     from startup. Returns the job-artifact removal counters.
+
+    P2-1/P2-3/P3-1 (enterprise re-audit 2026-12-13): a long-running server
+    previously only checked certificate expiry at STARTUP (a certbot
+    renewal or a self-signed rotation never took effect until restart, and
+    the served certificate could silently expire under an uptime longer
+    than its validity), never closed abandoned PTY sessions (16 abandoned
+    shells exhaust max_sessions for every key) and never pruned finalized
+    jobs/sessions rows. All three now ride the hourly pass.
     """
     removed: dict[str, int] = {"expired": 0, "over_count": 0, "orphans": 0, "over_size": 0}
     try:
@@ -65,9 +74,42 @@ def run_retention_pass(runtime: Runtime) -> dict[str, int]:
     except sqlite3.DatabaseError:
         log.exception("audit log retention failed (non-fatal)")
     try:
+        pruned = runtime.store.prune_finalized_rows(
+            days=runtime.config.exec.row_retention_days
+        )
+        if pruned:
+            log.info(
+                "row retention: pruned %d finalized job row(s), %d session row(s)",
+                pruned[0], pruned[1],
+            )
+    except sqlite3.DatabaseError:
+        log.exception("finalized-row pruning failed (non-fatal)")
+    try:
         removed = runtime.jobs.cleanup_job_artifacts() or removed
     except Exception:  # noqa: BLE001 - retention is best-effort, never fatal
         log.exception("job artifact retention failed (non-fatal)")
+    # P2-3: close abandoned interactive sessions. close_idle_sessions is
+    # thread-safe: it schedules the graceful close() back onto the
+    # manager's event loop (the periodic pass runs this function on a
+    # worker thread via asyncio.to_thread).
+    idle_timeout = runtime.config.exec.session_idle_timeout_s
+    if idle_timeout > 0:
+        try:
+            runtime.sessions.close_idle_sessions(idle_timeout)
+        except Exception:  # noqa: BLE001
+            log.exception("idle session sweep failed (non-fatal)")
+    # P2-1: certificate expiry must also be monitored WHILE RUNNING, not
+    # only at startup: certbot renews on disk and the loaded context keeps
+    # serving the OLD certificate until a restart.
+    try:
+        cert = getattr(runtime, "active_cert_path", None)
+        if cert is not None and runtime.config.tls.mode in ("manual", "certbot"):
+            expiry = expiry_warning_if_due(str(cert))
+            if expiry:
+                log.warning("TLS certificate expiring soon: %s (reload/restart "
+                            "the service to serve the renewed certificate)", expiry)
+    except Exception:  # noqa: BLE001
+        log.exception("TLS expiry check failed (non-fatal)")
     try:
         import shutil as _shutil
 
@@ -344,6 +386,22 @@ async def _amain(config: Config) -> int:
             "database is created (keys must be re-issued). See "
             "docs/TROUBLESHOOTING.md."
         ) from exc
+    # P2-2 (enterprise re-audit 2026-12-13): page-level corruption outside
+    # the schema pages previously passed startup and only surfaced as a
+    # confusing per-request failure hours later. quick_check is fast (it
+    # short-circuits on the first damaged page); fail loudly and EARLY with
+    # the same recovery guidance instead of serving from a corrupt file.
+    integrity = store.quick_check()
+    if integrity != "ok":
+        store.close()
+        raise ConfigError(
+            f"the UAEG database failed its integrity check "
+            f"({paths.database_path()}: quick_check={integrity}). Recovery: "
+            "stop the service, restore a recent backup (see "
+            "docs/BACKUP_AND_RESTORE.md) or move the file aside and restart "
+            "with a fresh database (keys must be re-issued). See "
+            "docs/TROUBLESHOOTING.md."
+        )
     runtime = Runtime(config, store)
 
     # Retention (B-11/C4/R-06): ONE bounded pass at startup, then the
@@ -367,6 +425,10 @@ async def _amain(config: Config) -> int:
 
     tls_result = _build_ssl_context(config)
     cert_path, key_path, ssl_ctx = tls_result
+    # P2-1: remember the ACTIVE certificate path so the hourly retention
+    # pass can re-check expiry while the server runs (the loaded context
+    # keeps serving the old certificate after an on-disk renewal).
+    runtime.active_cert_path = cert_path
 
     # A3: expiry must never be silent for operator-provided/certbot
     # certificates either - the self-signed path rotates itself via

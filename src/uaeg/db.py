@@ -19,7 +19,7 @@ import json
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -490,6 +490,43 @@ class Store:
             return str(row[0]) if row else "unknown"
         except sqlite3.DatabaseError as exc:
             return f"failed: {exc}"
+
+    @_locked
+    def prune_finalized_rows(self, days: int = 90) -> tuple[int, int]:
+        """P3-1 (enterprise re-audit 2026-12-13): delete FINALIZED
+        jobs/sessions rows older than ``days``.
+
+        The artifact retention (executor.jobs.cleanup_job_artifacts) removes
+        job DIRECTORIES but never the rows themselves, so the tables grew
+        monotonically (~500 jobs/day = ~180k rows/year) and summary/list
+        queries slowed over the life of the deployment. Running/open rows
+        are never touched; ``days=0`` disables pruning. Returns
+        (jobs_removed, sessions_removed).
+        """
+        if days <= 0:
+            return (0, 0)
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=days)
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+        cur = self._db.execute(
+            "DELETE FROM jobs WHERE status IN "
+            "('completed','failed','cancelled','interrupted') AND started_at < ?",
+            (cutoff,),
+        )
+        jobs_removed = cur.rowcount or 0
+        cur = self._db.execute(
+            "DELETE FROM sessions WHERE status IN "
+            "('closed','interrupted') AND created_at < ?",
+            (cutoff,),
+        )
+        sessions_removed = cur.rowcount or 0
+        if jobs_removed or sessions_removed:
+            self._db.commit()
+        else:
+            # ALWAYS commit: an open DML transaction would hold the write
+            # lock (the trim_exec_logs lesson).
+            self._db.commit()
+        return (jobs_removed, sessions_removed)
 
     @staticmethod
     def quick_check_on(path: Path | str) -> str:

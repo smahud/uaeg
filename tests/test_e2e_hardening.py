@@ -104,10 +104,12 @@ async def test_revocation_terminates_key_processes(server, env):
     # input injection).
     out = await cb.call_tool("shell_output", {"session_id": sid_a, "since_seq": 0})
     assert out.get("ok") is False
-    assert "different agent key" in out.get("error", "")
+    # P3-4 (enterprise re-audit 2026-12-13): cross-key errors use the SAME
+    # message as unknown ids - no existence oracle for probing keys.
+    assert "unknown or expired session_id" in out.get("error", "")
     st = await cb.call_tool("job_status", {"job_id": job_id_a})
     assert st.get("ok") is False
-    assert "different agent key" in st.get("error", "")
+    assert "unknown job_id" in st.get("error", "")
 
     # the OPERATOR (dashboard, passwordless legacy mode on the private test
     # bind) still sees everything: A's session closed and its job cancelled
@@ -178,7 +180,8 @@ async def test_revocation_keep_processes_opt_out(server, env):
     # the operator dashboard instead, then clean up through it as well.
     st = await cb.call_tool("job_status", {"job_id": job["job_id"]})
     assert st.get("ok") is False
-    assert "different agent key" in st.get("error", "")
+    # P3-4: same message as an unknown id (no existence oracle).
+    assert "unknown job_id" in st.get("error", "")
     base = f"http://127.0.0.1:{server.dashboard_port}"
     async with httpx.AsyncClient(timeout=30) as dash:
         r = await dash.get(f"{base}/api/jobs")
