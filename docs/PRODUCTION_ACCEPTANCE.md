@@ -68,7 +68,7 @@ sudo ./install.sh --domain gw.example.com        # or the verified one-line inst
 | 4.1 | Key generation works | `sudo uaeg generate --name "prod-agent"` | Secret printed exactly once; `uaeg keys list` shows the key `active` |
 | 4.2 | Dashboard password set | `sudo uaeg pass` | Interactive prompt completes (min 12 chars); takes effect immediately |
 | 4.3 | Public dashboard requires auth | open `https://HOST:3903` (if `--dashboard-bind public`) | Login page guards every route; unauthenticated API calls rejected. A wildcard bind without password + TLS refuses to *start* — that guard itself passing is part of this check |
-| 4.4 | Wrong key rejected | `curl -sk https://localhost:3902/mcp -H "Authorization: Bearer uaeg_invalid" -o /dev/null -w "%{http_code}\n"` | `401` (the auth middleware answers `Unauthorized: invalid or revoked bearer token` for any bogus bearer on `/mcp`); `LAST USED` in `uaeg keys list` does not advance for the bogus attempts |
+| 4.4 | Wrong key rejected | `curl -sk https://localhost:3902/mcp -H "Authorization: Bearer $BOGUS_KEY" -o /dev/null -w "%{http_code}\n"` | `401` (the auth middleware answers `Unauthorized: invalid or revoked bearer token` for any bogus bearer on `/mcp`); `LAST USED` in `uaeg keys list` does not advance for the bogus attempts |
 | 4.5 | Per-key separation understood | `uaeg keys list` | One named key per agent is the operating model (surgical revocation + per-agent audit) |
 
 ## 5. Functional gate

@@ -141,8 +141,6 @@ async def mcp_call(c, port: int, secret: str, method: str, params: dict | None =
 
 async def scenario_concurrent_requests(sessions, port, secret, n=150, conc=10) -> dict:
     """Concurrent authenticated MCP round-trips (shell_exec echo)."""
-    import httpx
-
     sem = asyncio.Semaphore(conc)
     latencies: list[float] = []
     errors = 0
