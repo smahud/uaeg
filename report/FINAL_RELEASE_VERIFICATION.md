@@ -93,10 +93,26 @@ purge + unrelated-resource check).
 
 ## 7. Delivery record for this closure round
 
-The closure delta is delivered through the repository's PR flow (the
-mandated protected-branch workflow — direct pushes to `main` are
-rejected by branch protection with `enforce_admins`, which is the
-owner's own governance). The pull request's CI run and the post-merge
-run on `main` are the authoritative evidence for the closure tree; the
-exact-SHA release gate re-verifies whatever SHA is finally tagged. No
-tag, no release and no manifest is created by this session.
+Delivered through the repository's PR flow (the mandated protected-branch
+workflow — direct pushes to `main` are rejected by branch protection with
+`enforce_admins`, which is the owner's own governance):
+
+- Pull request: https://github.com/smahud/uaeg/pull/3
+  (`release/v1.1.0-closure` → `main`; delete the branch after merging so
+  only `main` remains).
+- Closure series: `6832e09` (soak fixes + tests + CI wiring) →
+  `766109b` (documentation sync) → `2a04129` (final closure reports) →
+  the delivery-record commit on top (this section).
+- Authoritative CI on the closure code state `2a04129`: run
+  https://github.com/smahud/uaeg/actions/runs/49148063387 — completed,
+  **success, all 12 required contexts** (Test 3.11/3.12/3.13, os-support,
+  ShellCheck, ruff, pip-audit, gitleaks, SBOM, pre-commit,
+  upgrade-contract, installer smoke — the per-job record was queried via
+  the Actions API on 2026-12-14). gitleaks is thereby verified remotely
+  for the closure tree, closing the one gate the local environment
+  cannot run.
+- The merge itself remains BLOCKED by finding G-2 (single-approver
+  deadlock) until the owner resolves it; the post-merge run on `main`
+  becomes the authoritative evidence for the merged tree, and the
+  exact-SHA release gate re-verifies whatever SHA is finally tagged.
+- No tag, no release and no manifest is created by this session.
