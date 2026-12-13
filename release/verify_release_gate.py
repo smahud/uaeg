@@ -49,7 +49,7 @@ REQUIRED_JOBS = (
     "Python lint (ruff)",
     "Dependency audit (pip-audit)",
     "Secret scanning (gitleaks)",
-    "SBOM generation (CycloneDX)",
+    "SBOM generation (CycloneDX, full closure)",
     "Pre-commit (hygiene + ruff + bash -n)",
     "Safe-upgrade contract tests (bootstrap + updater)",
     "Install script smoke (no-service mode)",

@@ -16,6 +16,15 @@
 #   - init-system aware: stops/disables the service under systemd OR
 #     OpenRC (Alpine).
 #
+# v1.1.0 (enterprise re-audit 2026-12-13):
+#   - P2-4: --purge is DESTRUCTIVE and irreversible (keys DB, TLS material,
+#     full backups); it now requires an explicit interactive confirmation
+#     (or --yes for unattended use - print the exact paths first either way).
+#   - P2-5: the uninstall lock now takes THE SAME LOCK FILE the
+#     installer/updater hold (/var/lock/uaeg-upgrade.lock) - the previous
+#     separate uaeg-uninstall.lock provided zero mutual exclusion, so a
+#     concurrent install/repair could interleave with the rm -rf.
+#
 set -euo pipefail
 
 SERVICE_NAME="uaeg"
@@ -25,6 +34,7 @@ DATA_DIR="/var/lib/uaeg"
 BACKUPS_DIR="/var/backups/uaeg"
 UPGRADE_CACHE_DIR=""          # derived from DATA_DIR below (P3, F-11)
 PURGE=0
+ASSUME_YES=0
 
 # Original command line, preserved verbatim (audit 2026-12-12, S1).
 ORIGINAL_ARGS=("$@")
@@ -51,6 +61,7 @@ safe_rm() {  # validated rm -rf (refuse "", "/", relative paths)
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --purge)          PURGE=1; shift ;;
+    -y|--yes)         ASSUME_YES=1; shift ;;
     --install-dir)    need_value "$1" "$#" "${2:-}"; INSTALL_DIR="$2"; shift 2 ;;
     --config-dir)     need_value "$1" "$#" "${2:-}"; CONFIG_DIR="$2"; shift 2 ;;
     --data-dir)       need_value "$1" "$#" "${2:-}"; DATA_DIR="$2"; shift 2 ;;
@@ -61,7 +72,9 @@ UAEG uninstaller
 
 Options:
   --purge            also remove config, data AND the secret-bearing
-                     upgrade backups (/var/backups/uaeg)
+                     upgrade backups (/var/backups/uaeg) - IRREVERSIBLE;
+                     asks for confirmation unless --yes is also given
+  --yes, -y          non-interactive: skip the --purge confirmation
   --install-dir PATH [/opt/uaeg]
   --config-dir PATH  [/etc/uaeg]
   --data-dir PATH    [/var/lib/uaeg]
@@ -86,8 +99,13 @@ UPGRADE_CACHE_DIR="${DATA_DIR%/}/upgrade"
 
 # P3 (F-11): a concurrent install/upgrade fighting an uninstall corrupts
 # the installation - take the same lock the updaters use when available.
+# P2-5 (enterprise re-audit 2026-12-13): THE SAME LOCK FILE
+# (/var/lock/uaeg-upgrade.lock) as install.sh/updater.sh - the previous
+# separate uaeg-uninstall.lock file provided ZERO mutual exclusion (flock
+# on different files never conflicts), so a concurrent install.sh --repair
+# or updater run could interleave with this rm -rf.
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"/var/lock/uaeg-uninstall.lock"
+  exec 9>"/var/lock/uaeg-upgrade.lock"
   if ! flock -n 9; then
     echo "ERROR: another UAEG installer/updater is running - try again after it finishes" >&2
     exit 1
@@ -130,6 +148,26 @@ rm -f /usr/local/bin/uaeg /usr/local/sbin/uaeg-upgrade
 warn "detached background jobs (if any) keep running; inspect $DATA_DIR/jobs"
 
 if [[ $PURGE -eq 1 ]]; then
+  # P2-4 (enterprise re-audit 2026-12-13): --purge destroys the ONLY copies
+  # of the agent keys, TLS material and the full upgrade backups - every
+  # other destructive operation in this suite asks first; this one must
+  # too. Print the exact paths, then require an explicit y/N (or --yes).
+  say "purge will IRREVERSIBLY remove:"
+  echo "  $CONFIG_DIR       (configuration, TLS material)"
+  echo "  $DATA_DIR         (keys database, job output, audit logs)"
+  echo "  $BACKUPS_DIR      (upgrade backups - FULL COPIES of the keys DB)"
+  echo "  $UPGRADE_CACHE_DIR  (cached verified updater)"
+  if [[ $ASSUME_YES -ne 1 ]]; then
+    if [[ -t 0 ]]; then
+      read -r -p "type YES to purge everything: " answer </dev/tty
+    else
+      read -r -p "type YES to purge everything: " answer || answer=""
+    fi
+    if [[ "$answer" != "YES" ]]; then
+      echo "confirmation not received - keeping config, data and backups; aborting purge" >&2
+      exit 1
+    fi
+  fi
   say "purging configuration and data"
   safe_rm "$CONFIG_DIR"
   safe_rm "$DATA_DIR"

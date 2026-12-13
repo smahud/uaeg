@@ -1190,11 +1190,102 @@ Recovery:
   # every exit path (replaced later by the rollback trap, which also
   # calls cleanup_tmp_src).
   trap cleanup_tmp_src EXIT
-  TARBALL_URL="https://github.com/smahud/uaeg/archive/refs/tags/v${VERSION#v}.tar.gz"
-  curl -fsSL "$TARBALL_URL" | tar -C "$TMP_SRC" -xz
+
+  # P1-2 (enterprise re-audit 2026-12-13): the fresh-install source fetch
+  # is now COVERED BY THE RELEASE SIGNATURE. Previously the application
+  # source (which runs as root) was extracted from GitHub's auto-generated
+  # archive protected ONLY by TLS, even though a signed manifest pinning
+  # that exact release exists - weaker trust than the upgrade path for the
+  # same artifact class. Order: (1) fetch + Ed25519-verify the signed
+  # manifest for this version, (2) when it pins a source archive
+  # (v1.1.0+), download THAT asset and verify sha256+size, (3) fall back
+  # to the auto-archive for older releases, verifying the extracted
+  # install.sh/upgrade.sh against the manifest pins (partial coverage,
+  # loudly stated).
+  rel_tag="v${VERSION#v}"
+  manifest_json="$TMP_SRC/manifest.json" manifest_sig="$TMP_SRC/manifest.json.sig"
+  say "fetching the signed release manifest for $rel_tag"
+  if curl -fsSL --max-time 120 -o "$manifest_json" \
+       "$RELEASE_DOWNLOAD_BASE/$rel_tag/uaeg-manifest.json" \
+     && curl -fsSL --max-time 120 -o "$manifest_sig" \
+       "$RELEASE_DOWNLOAD_BASE/$rel_tag/uaeg-manifest.json.sig"; then
+    if ! verify_manifest_signature "$manifest_json" "$manifest_sig"; then
+      die "RELEASE MANIFEST SIGNATURE INVALID for $rel_tag.
+The manifest is not signed by ANY trusted UAEG release key - the source
+fetch is refused. Nothing was executed or changed."
+    fi
+    read -r SRC_ARCHIVE_PATH SRC_ARCHIVE_SHA SRC_ARCHIVE_SIZE SRC_ARCHIVE_VER \
+      < <(python3 - "$manifest_json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    m = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    raise SystemExit(0)
+src = (m.get("source") or {}).get("archive") or {}
+path, sha, size = src.get("path"), src.get("sha256"), src.get("size")
+ver = m.get("version", "")
+if path and sha and isinstance(size, int) and path.endswith(".tar.gz"):
+    print(path, sha, size, ver)
+PY
+)
+    if [[ -n "${SRC_ARCHIVE_PATH:-}" && -n "${SRC_ARCHIVE_SHA:-}" && "$SRC_ARCHIVE_VER" == "$VERSION" ]]; then
+      say "downloading the signed source archive: $SRC_ARCHIVE_PATH"
+      # Neutral local name: the extraction target dir below is located via
+      # the 'uaeg-*' glob and must not collide with the archive file.
+      src_archive="$TMP_SRC/source-archive.tar.gz"
+      curl -fsSL --max-time 300 -o "$src_archive" \
+        "$RELEASE_DOWNLOAD_BASE/$rel_tag/$SRC_ARCHIVE_PATH" \
+        || die "could not download the source archive $SRC_ARCHIVE_PATH (nothing was changed)"
+      got_arc_sha=""; got_arc_size=""
+      got_arc_sha="$(sha256sum "$src_archive" | awk '{print $1}')"
+      got_arc_size="$(wc -c < "$src_archive")"
+      [[ "$got_arc_sha" == "$SRC_ARCHIVE_SHA" ]] \
+        || die "SOURCE ARCHIVE SHA-256 MISMATCH (expected $SRC_ARCHIVE_SHA, got $got_arc_sha).
+The downloaded source does not match the SIGNED manifest - refusing to install."
+      [[ "$got_arc_size" == "$SRC_ARCHIVE_SIZE" ]] \
+        || die "source archive size mismatch (expected $SRC_ARCHIVE_SIZE, got $got_arc_size)"
+      say "source archive verified against the signed manifest (${got_arc_sha:0:16}...)"
+      tar -C "$TMP_SRC" -xzf "$src_archive"
+    else
+      # Older release (pre source-pinning): auto-archive, but the extracted
+      # installer scripts are still verified against the manifest pins.
+      say "release predates source archiving - using the GitHub archive"
+      curl -fsSL "https://github.com/smahud/uaeg/archive/refs/tags/${rel_tag}.tar.gz" | tar -C "$TMP_SRC" -xz
+      probe_dir=""
+      probe_dir="$(echo "$TMP_SRC"/uaeg-*)"
+      python3 - "$manifest_json" "$probe_dir" "$VERSION" <<'PY' || die "the extracted release does NOT match the signed manifest - refusing to install (nothing was changed)"
+import hashlib, json, sys
+from pathlib import Path
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+src_dir, version = Path(sys.argv[2]), sys.argv[3]
+if str(m.get("version", "")) != version:
+    raise SystemExit(0)  # manifest for a different release: nothing to compare
+problems = []
+for name in ("install.sh", "upgrade.sh"):
+    pinned = (m.get("assets") or {}).get(name) or {}
+    want = (pinned.get("sha256") or "").lower()
+    if not want:
+        continue
+    f = src_dir / name
+    if not f.is_file():
+        problems.append(f"{name} missing from the extracted archive")
+        continue
+    got = hashlib.sha256(f.read_bytes()).hexdigest()
+    if got != want:
+        problems.append(f"{name}: extracted {got[:16]}... != manifest pin {want[:16]}...")
+if problems:
+    for p in problems:
+        print(f"  MISMATCH: {p}", file=sys.stderr)
+    raise SystemExit(1)
+print("  extracted install.sh/upgrade.sh match the signed manifest (source pinning unavailable for this release)")
+PY
+    fi
+  else
+    die "could not download the release manifest for $rel_tag from the release channel - refusing an UNVERIFIED source fetch (nothing was changed). Manual recovery: follow the documented one-time bootstrap refresh in docs/BOOTSTRAP.md"
+  fi
   SCRIPT_DIR="$(echo "$TMP_SRC"/uaeg-*)"
   [[ -f "$SCRIPT_DIR/pyproject.toml" ]] || die "downloaded release archive is missing pyproject.toml"
-  say "source ready: $SCRIPT_DIR"
+  say "source ready: $SCRIPT_DIR (signature-verified)"
 fi
 
 # ----------------------------------------------------------------------
@@ -1670,7 +1761,15 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 say "installing python dependencies (pinned: mcp/starlette/uvicorn)"
-"$VENV_DIR/bin/pip" install --upgrade -q pip setuptools wheel
+# P2-7 (enterprise re-audit 2026-12-13): the BUILD TOOLCHAIN is pinned too.
+# `pip install --upgrade pip setuptools wheel` pulled the LATEST releases
+# from PyPI at install/upgrade time (as root) - a compromised or yanked
+# toolchain release would ship straight into every deployment, while the
+# application dependencies themselves are ==-pinned. Same supply-chain
+# posture as the CI action pins (A5). Bump deliberately, with a release
+# note, never implicitly.
+"$VENV_DIR/bin/pip" install -q \
+  "pip==25.3" "setuptools==80.9.0" "wheel==0.45.1"
 "$VENV_DIR/bin/pip" install -q --no-build-isolation -e "$INSTALL_DIR"
 
 ln -sf "$VENV_DIR/bin/uaeg" /usr/local/bin/uaeg

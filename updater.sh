@@ -324,25 +324,82 @@ instead:  sudo bash install.sh    (nothing was changed)"
 selfupdate_guard "${ORIGINAL_ARGS[@]}"
 
 # ----------------------------------------------------------------------
-# systemd helpers (tolerant of hosts without systemd)
+# Service helpers - INIT-AWARE (P1-3, enterprise re-audit 2026-12-13)
 # ----------------------------------------------------------------------
+# The helpers were systemctl-only: on an OpenRC host (Alpine, "Full"
+# support per docs/OS_SUPPORT.md) no systemd unit exists, detect_installation
+# degraded to NO_SERVICE=1 and the upgrade replaced the application under
+# the RUNNING daemon, never restarted it, then accepted the still-running
+# OLD process's /healthz answer as verification - the upgrade was declared
+# SUCCESSFUL without the new code ever having booted (a broken release only
+# surfaced at the next manual restart, outside the automatic-rollback
+# window). The helpers now dispatch to the DETECTED init system exactly like
+# install.sh always did, and verify_upgrade additionally requires the
+# /healthz VERSION to equal the target (an old-code listener can never
+# authorize a new-code release again).
+# ----------------------------------------------------------------------
+INIT_SYSTEM="none"   # systemd | openrc | none (resolved in detect_installation)
+
+detect_init_system() {
+  # UAEG_OPENRC_INIT_DIR: test-harness override (default: the real path) -
+  # the same escape hatch install.sh's write_openrc_unit provides.
+  local orc_dir="${UAEG_OPENRC_INIT_DIR:-/etc/init.d}"
+  if command -v systemctl >/dev/null 2>&1 \
+     && systemctl list-unit-files 2>/dev/null | grep -q "^${SERVICE_NAME}\\.service"; then
+    INIT_SYSTEM="systemd"
+  elif command -v rc-service >/dev/null 2>&1 \
+       && [[ -f "$orc_dir/${SERVICE_NAME}" ]]; then
+    INIT_SYSTEM="openrc"
+  else
+    INIT_SYSTEM="none"
+  fi
+}
+
 svc_active() {
   [[ $NO_SERVICE -eq 1 ]] && return 1
-  systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
+  case "$INIT_SYSTEM" in
+    systemd) systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null ;;
+    openrc)  rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+    *)       return 1 ;;
+  esac
 }
 # NOTE: the svc_* mutators must ALWAYS return 0 - a bare `[[ ]] && { ...; }`
 # would return 1 when NO_SERVICE=1 and kill the caller under `set -e`.
 svc_stop() {
-  if [[ $NO_SERVICE -eq 0 ]]; then systemctl stop "$SERVICE_NAME" 2>/dev/null || true; fi
+  if [[ $NO_SERVICE -eq 0 ]]; then
+    case "$INIT_SYSTEM" in
+      systemd) systemctl stop "$SERVICE_NAME" 2>/dev/null || true ;;
+      openrc)  rc-service "$SERVICE_NAME" stop 2>/dev/null || true ;;
+    esac
+  fi
   return 0
 }
 svc_start() {
-  if [[ $NO_SERVICE -eq 0 ]]; then systemctl start "$SERVICE_NAME" 2>/dev/null || true; fi
+  if [[ $NO_SERVICE -eq 0 ]]; then
+    case "$INIT_SYSTEM" in
+      systemd) systemctl start "$SERVICE_NAME" 2>/dev/null || true ;;
+      openrc)  rc-service "$SERVICE_NAME" start 2>/dev/null || true ;;
+    esac
+  fi
   return 0
 }
 svc_restart() {
-  if [[ $NO_SERVICE -eq 0 ]]; then systemctl restart "$SERVICE_NAME" 2>/dev/null || true; fi
+  if [[ $NO_SERVICE -eq 0 ]]; then
+    case "$INIT_SYSTEM" in
+      systemd) systemctl restart "$SERVICE_NAME" 2>/dev/null || true ;;
+      openrc)  rc-service "$SERVICE_NAME" restart 2>/dev/null || true ;;
+    esac
+  fi
   return 0
+}
+
+# Init-aware operator hint for the service-management commands.
+svc_hint() {
+  case "$INIT_SYSTEM" in
+    systemd) echo "systemctl ${1:-status} $SERVICE_NAME" ;;
+    openrc)  echo "rc-service $SERVICE_NAME ${1:-status}" ;;
+    *)       echo "uaeg service ${1:-status} (no init system detected)" ;;
+  esac
 }
 
 # ----------------------------------------------------------------------
@@ -355,11 +412,25 @@ UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 detect_installation() {
   local unit_exec="" unit_cfg="" unit_data=""
 
+  # P1-3: resolve the init system FIRST so OpenRC hosts get real service
+  # management instead of silently degrading to NO_SERVICE=1.
+  detect_init_system
+
   if [[ -f "$UNIT_FILE" ]]; then
     HAS_SERVICE=1
     unit_exec="$(sed -n 's/^ExecStart=//p' "$UNIT_FILE" | head -1)"
     unit_cfg="$(sed -n 's/^Environment=UAEG_CONFIG=//p' "$UNIT_FILE" | head -1)"
     unit_data="$(sed -n 's/^Environment=UAEG_DATA_DIR=//p' "$UNIT_FILE" | head -1)"
+  elif [[ "$INIT_SYSTEM" == "openrc" ]]; then
+    # OpenRC installation (install.sh write_openrc_unit): the init script
+    # carries the same coordinates - command="<venv>/uaeg" and
+    # supervise_daemon_args="--env UAEG_CONFIG=... --env UAEG_DATA_DIR=...".
+    HAS_SERVICE=1
+    local orc="${UAEG_OPENRC_INIT_DIR:-/etc/init.d}/${SERVICE_NAME}"
+    unit_exec="$(sed -n 's/^command="\(.*\)"/\1/p' "$orc" | head -1)"
+    # (strip a possible trailing quote: the args live inside one big "..." )
+    unit_cfg="$(sed -n 's/.*--env UAEG_CONFIG=\([^ "\'']*\).*/\1/p' "$orc" | head -1)"
+    unit_data="$(sed -n 's/.*--env UAEG_DATA_DIR=\([^ "\'']*\).*/\1/p' "$orc" | head -1)"
   fi
 
   # -- install dir ---------------------------------------------------
@@ -414,7 +485,7 @@ detect_installation() {
     fi
   fi
   if [[ $HAS_SERVICE -eq 0 && $NO_SERVICE -eq 0 ]]; then
-    warn "systemd unit '${SERVICE_NAME}.service' not detected - continuing without service management"
+    warn "no systemd unit or OpenRC init script for '${SERVICE_NAME}' detected - continuing without service management"
     NO_SERVICE=1
   fi
 
@@ -586,6 +657,17 @@ PY
       || die "application backup failed - upgrade aborted, NOTHING was changed"
   fi
 
+  # P2-6 (enterprise re-audit 2026-12-13): completeness marker. A SIGKILL
+  # or power loss mid-cp leaves a PARTIAL backup dir that is byte-for-byte
+  # indistinguishable from a valid one; latest_backup_dir (newest by name)
+  # would later select it for --rollback and copy partial data over the
+  # live GOOD state. install.sh fixed exactly this class with its own
+  # .backup-complete marker (audit F-04); the updater backup never got the
+  # same fix. Every consumer now ignores (and prune cleans up) dirs
+  # without the marker - an interrupted backup can never be restored.
+  touch "$BACKUP_DIR/.backup-complete" \
+    || die "backup marker could not be written - upgrade aborted, NOTHING was changed"
+
   BACKUP_MADE=1
 }
 
@@ -695,6 +777,16 @@ prune_backups() {  # keep the newest $KEEP_BACKUPS upgrade dirs (always >= 1:
   local keep="$KEEP_BACKUPS"
   [[ "$keep" =~ ^[0-9]+$ ]] || keep=5
   [[ "$keep" -ge 1 ]] || keep=1
+  # P2-6: markerless dirs are the debris of interrupted backups - they can
+  # never be restored, so remove them first (they must not count against
+  # the keep budget either).
+  local junk
+  while IFS= read -r junk; do
+    [[ -n "$junk" ]] || continue
+    warn "retention: removing INCOMPLETE backup $junk (no .backup-complete marker)"
+    safe_rm "$junk"
+  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null \
+             ! -exec test -f '{}/.backup-complete' \;)
   local old
   while IFS= read -r old; do
     warn "retention: removing old backup $old (keep=$keep)"
@@ -766,7 +858,18 @@ PY
 }
 
 latest_backup_dir() {
-  find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | sort -r | sed -n 1p
+  # P2-6: only COMPLETE backups (marker present) are selectable; a
+  # partial dir from an interrupted create_backup is never a restore
+  # source - restoring it would destroy the newer live state.
+  local d
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    if [[ -f "$d/.backup-complete" ]]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | sort -r)
+  return 0
 }
 
 # ----------------------------------------------------------------------
@@ -1051,6 +1154,38 @@ if problems:
     sys.exit(1)
 print("source verification: staged install.sh/upgrade.sh match the signed release manifest")
 PY
+  # P1-1 (enterprise re-audit 2026-12-13): the signed manifest pins the
+  # exact commit of the release. The staged clone's HEAD must equal it -
+  # this covers the ENTIRE application source (src/uaeg/** that will run
+  # as root), not only the two installer scripts hashed above. A moved
+  # tag or a tampered tree cannot pass. Older manifests (pre-v1.1.0)
+  # carry no source pin: warn and continue (documented compatibility).
+  local pinned_sha=""
+  pinned_sha="$(python3 - "$manifest" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    m = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    raise SystemExit(0)
+sha = ((m.get("source") or {}).get("git_sha") or "").strip()
+if sha:
+    print(sha)
+PY
+)"
+  if [[ -n "$pinned_sha" ]]; then
+    local staged_head=""
+    staged_head="$(git -C "$SOURCE_DIR" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -z "$staged_head" ]]; then
+      die "staged source is not a git checkout but the manifest pins commit $pinned_sha - verification FAILED (nothing was changed)"
+    elif [[ "$staged_head" != "$pinned_sha" ]]; then
+      die "staged source HEAD ($staged_head) does NOT match the signed manifest pin ($pinned_sha).
+The tag may have been moved or the remote tree tampered with - NOTHING was changed."
+    else
+      say "source verification: staged tree is the exact pinned commit ${pinned_sha:0:12}"
+    fi
+  else
+    say "source verification: manifest predates source pinning (no git_sha) - installer hashes only"
+  fi
 }
 
 # ----------------------------------------------------------------------
@@ -1081,22 +1216,41 @@ verify_upgrade() {  # $1 = before-state.json ; returns 0 when everything passes
 
   if [[ $NO_SERVICE -eq 0 ]]; then
     if svc_active; then
-      say "verification: service active"
+      say "verification: service active ($INIT_SYSTEM)"
     else
       warn "verification: service NOT active"
       return 1
     fi
-    if curl -sk --max-time 3 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null | grep -q '"ok"'; then
-      say "verification: /healthz OK (port $mcp_port)"
+    # P1-3 (enterprise re-audit 2026-12-13): a bare '"ok"' answer proves
+    # only that SOMETHING listens - after a failed restart it can be the
+    # supervisor's leftover OLD process serving the previous code. The
+    # health answer must also carry the TARGET version for the upgrade to
+    # count as verified.
+    local health_ver=""
+    health_ver="$(curl -sk --max-time 3 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null \
+                  | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true)"
+    if [[ -n "$health_ver" && "$health_ver" == "$TARGET_VERSION" ]]; then
+      say "verification: /healthz OK (port $mcp_port, version $health_ver)"
+    elif [[ -n "$health_ver" ]]; then
+      warn "verification: /healthz reports version $health_ver but the target is $TARGET_VERSION"
+      warn "  (an OLD process is still serving - the new code never booted; rolling back)"
+      return 1
     else
       warn "verification: /healthz not answering on port $mcp_port"
       return 1
     fi
   elif [[ $SKIP_SMOKE -eq 0 ]]; then
-    # no systemd: boot the server briefly and prove it serves (smoke test)
-    if curl -sk --max-time 2 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null | grep -q '"ok"'; then
-      say "verification: a running instance answers /healthz (smoke skipped)"
+    # no service manager: prove the NEW code actually serves.
+    local pre_ver=""
+    pre_ver="$(curl -sk --max-time 2 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true)"
+    if [[ -n "$pre_ver" && "$pre_ver" == "$TARGET_VERSION" ]]; then
+      say "verification: the running instance already serves v$TARGET_VERSION"
     else
+      if [[ -n "$pre_ver" ]]; then
+        warn "verification: a listener answers but reports v$pre_ver (not the target $TARGET_VERSION)"
+        warn "  - an operator-started OLD instance holds the port; the new code cannot be proven"
+      fi
       say "verification: smoke test - briefly running the server (--no-service)"
       local smoke_log="$BACKUP_DIR/smoke-serve.log" smoke_pid=""
       UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
@@ -1238,7 +1392,7 @@ perform_rollback() {
     if svc_active; then
       say "rollback verified: service active again"
     else
-      warn "rollback: service not active - start manually: systemctl start $SERVICE_NAME"
+      warn "rollback: service not active - start manually: $(svc_hint start)"
       restored_ok=0
     fi
   elif [[ $SKIP_SMOKE -eq 0 ]]; then
@@ -1341,7 +1495,7 @@ run_check() {
   echo "  version        : $CUR_VERSION"
   echo "  data           : $DATA_DIR"
   echo "  configuration  : $CONFIG_FILE"
-  echo "  service        : $([[ $NO_SERVICE -eq 1 ]] && echo 'no systemd (--no-service)' || echo "$SERVICE_NAME ($(svc_active && echo active || echo inactive))")"
+  echo "  service        : $([[ $NO_SERVICE -eq 1 ]] && echo 'no service manager (--no-service)' || echo "$SERVICE_NAME [$INIT_SYSTEM] ($(svc_active && echo active || echo inactive))")"
   if [[ $IS_INSTALLED -eq 1 ]]; then
     local st="$BACKUP_ROOT/.check-state.json"
     read_state "$st"
@@ -1405,12 +1559,20 @@ run_rollback() {
   local target="$ROLLBACK_TARGET"
   if [[ -z "$target" ]]; then
     target="$(latest_backup_dir)"
-    [[ -n "$target" ]] || die "no upgrade backup found in $BACKUP_ROOT"
+    [[ -n "$target" ]] || die "no COMPLETE upgrade backup found in $BACKUP_ROOT (interrupted backups without the .backup-complete marker are never restorable)"
   elif [[ ! -d "$target" ]]; then
     # allow a timestamp prefix or a bare dir name
     target="$BACKUP_ROOT/upgrade-${target#upgrade-}"
     [[ -d "$target" ]] || target="$(find "$BACKUP_ROOT" -maxdepth 1 -name "upgrade-*$(basename "$ROLLBACK_TARGET")*" -type d 2>/dev/null | sort -r | sed -n 1p)"
     [[ -n "$target" && -d "$target" ]] || die "backup not found for '$ROLLBACK_TARGET' (see: ls $BACKUP_ROOT)"
+  fi
+  # P2-6: an explicitly named (or latest-selected) backup must ALSO be
+  # complete - this is the last line of defense against restoring a
+  # partial copy over good live data. The AUTOMATIC rollback path
+  # (perform_rollback) restores the backup the updater itself created in
+  # the same run and never goes through run_rollback.
+  if [[ ! -f "$target/.backup-complete" ]]; then
+    die "backup '$target' is INCOMPLETE (no .backup-complete marker - an interrupted create_backup); refusing to restore it over live data"
   fi
 
   echo
@@ -1491,13 +1653,13 @@ v$bk_from from its immutable tag first and re-run --rollback."
     if svc_active; then
       say "rollback verified: service active again"
     else
-      warn "rollback: service not active - start manually: systemctl start $SERVICE_NAME"
+      warn "rollback: service not active - start manually: $(svc_hint start)"
       restored_ok=0
     fi
   fi
   [[ $restored_ok -eq 1 ]] && say "rollback complete and verified."
   echo
-  echo "  service : systemctl status $SERVICE_NAME"
+  echo "  service : $(svc_hint status)"
   echo "  keys    : sudo uaeg keys list"
   echo
 }

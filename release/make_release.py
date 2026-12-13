@@ -6,10 +6,26 @@ Run from the repository root BEFORE tagging a release:
     python3 release/make_release.py --key /path/to/uaeg-release-<N>.key
 
 Produces under release/manifests/v<version>/:
-  - uaeg-manifest.json      release manifest (asset inventory + updater coords)
+  - uaeg-manifest.json      release manifest (asset inventory + updater coords
+                            + source pinning + SBOM coordinates)
   - uaeg-manifest.json.sig  Ed25519 signature over the EXACT manifest bytes
+  - uaeg-<version>.tar.gz   deterministic source archive (git archive)
   - install.sh.sha256, upgrade.sh.sha256, uaeg-updater-<v>.sh.sha256
     (sha256sum -c compatible sidecars, for human verification)
+
+Enterprise re-audit 2026-12-13 (P1-1): the manifest now pins the ENTIRE
+application source, not only the three installer scripts -
+  source.git_sha  the exact commit the tag must point at (the updater
+                  verifies its staging clone's HEAD against it; a moved
+                  tag or a tampered tree cannot pass)
+  source.archive  a deterministic `git archive` tarball shipped as a
+                  release asset (the fresh-install path downloads and
+                  hash-verifies it instead of the auto-generated GitHub
+                  archive that no signature covers)
+and, when an SBOM is available (--sbom / uaeg-sbom.cdx.json),
+  sbom.sha256/size  so the published SBOM is covered by the publisher
+                  signature as well (an attacker cannot swap the SBOM
+                  without breaking the manifest signature).
 
 The private signing key is NEVER committed; only the public key lives in
 release/keys/. CI verifies the signature with the public key before any
@@ -48,12 +64,63 @@ def read_version() -> str:
     return m.group(1)
 
 
+def git_sha() -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "HEAD"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"cannot resolve HEAD: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def build_source_archive(out_dir: Path, version: str) -> tuple[str, str, int]:
+    """Deterministic source archive via git archive (P1-1).
+
+    Returns (path, sha256, size). The archive content is derived from the
+    committed tree only (git archive ignores uncommitted changes), so the
+    hash pins exactly what the tag will contain.
+    """
+    archive = out_dir / f"uaeg-{version}.tar.gz"
+    proc = subprocess.run(
+        [
+            "git", "-C", str(REPO), "archive",
+            "--format=tar.gz",
+            f"--prefix=uaeg-{version}/",
+            "-o", str(archive),
+            "HEAD",
+        ],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"git archive failed: {proc.stderr.strip()}")
+    return archive.name, sha256_file(archive), archive.stat().st_size
+
+
+def signing_key_fingerprint(key_path: str) -> str:
+    """SHA-256 fingerprint of the public half of the signing key (P2-8:
+    key-attribution/rotation auditing)."""
+    pub = subprocess.run(
+        ["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+        capture_output=True,
+    )
+    if pub.returncode != 0:
+        return ""
+    return hashlib.sha256(pub.stdout).hexdigest()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--key",
         default=os.environ.get("UAEG_RELEASE_SIGNING_KEY", ""),
         help="path to the Ed25519 private key (never committed)",
+    )
+    ap.add_argument(
+        "--sbom",
+        default="uaeg-sbom.cdx.json",
+        help="path to the CycloneDX SBOM to pin in the manifest "
+             "(default: uaeg-sbom.cdx.json in the CWD; 'none' to skip)",
     )
     args = ap.parse_args()
 
@@ -67,6 +134,13 @@ def main() -> int:
     for name, path in files.items():
         if not path.is_file():
             sys.exit(f"missing {name} ({path})")
+
+    out_dir = REPO / "release" / "manifests" / f"v{version}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # P1-1: pin the application source itself.
+    sha = git_sha()
+    archive_name, archive_sha, archive_size = build_source_archive(out_dir, version)
 
     manifest = {
         "product": "uaeg",
@@ -90,10 +164,44 @@ def main() -> int:
                 "size": files["upgrade.sh"].stat().st_size,
             },
         },
+        # P1-1 (enterprise re-audit 2026-12-13): the signed manifest now
+        # covers the APPLICATION SOURCE, not only the installer scripts.
+        # Consumers: updater.sh verifies its staging clone's HEAD against
+        # git_sha; install.sh (fresh installs) downloads the deterministic
+        # archive asset and verifies its hash instead of the unsigned
+        # GitHub auto-generated tarball.
+        "source": {
+            "git_sha": sha,
+            "archive": {
+                "path": archive_name,
+                "sha256": archive_sha,
+                "size": archive_size,
+            },
+        },
     }
 
-    out_dir = REPO / "release" / "manifests" / f"v{version}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # P2-8: attribute the signature to a specific key (rotation auditing).
+    if args.key:
+        fp = signing_key_fingerprint(args.key)
+        if fp:
+            manifest["signing_key_fingerprint"] = fp
+
+    # Pin the SBOM into the signed manifest so the published SBOM cannot
+    # be swapped without breaking the signature (enterprise program).
+    sbom_path = Path(args.sbom)
+    if args.sbom != "none" and sbom_path.is_file():
+        manifest["sbom"] = {
+            "path": "uaeg-sbom.cdx.json",
+            "sha256": sha256_file(sbom_path),
+            "size": sbom_path.stat().st_size,
+        }
+        print(f"sbom pinned      : {sbom_path} ({manifest['sbom']['sha256'][:16]}...)")
+    elif args.sbom != "none":
+        print(
+            f"note: SBOM '{args.sbom}' not found - manifest will NOT pin an "
+            "SBOM (generate it first: python3 release/make_sbom.py)"
+        )
+
     manifest_path = out_dir / "uaeg-manifest.json"
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -154,7 +262,8 @@ def main() -> int:
     print(f"manifest written : {manifest_path}")
     print(f"signature written: {sig_path} (verified against {verified_with})")
     print(f"updater asset    : {updater_name}")
-    print("commit these files, then tag v" + version)
+    print(f"source pin       : git_sha={sha[:12]} archive={archive_name} ({archive_sha[:16]}...)")
+    print("commit these files, then tag v" + version + " AT THIS COMMIT")
     return 0
 
 

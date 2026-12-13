@@ -76,27 +76,75 @@ jobs:
         run: |
           python3 release/verify_release.py
 
+      - name: Verify the pinned SBOM and source archive (P1-1, enterprise re-audit 2026-12-13)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          MDIR="release/manifests/v${VERSION}"
+          python3 - "$MDIR" "$VERSION" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          mdir, version = Path(sys.argv[1]), sys.argv[2]
+          m = json.loads((mdir / "uaeg-manifest.json").read_text())
+          # 1) the manifest pins the exact commit this tag points at
+          pinned_sha = ((m.get("source") or {}).get("git_sha") or "")
+          assert pinned_sha, "manifest lacks source.git_sha (source pinning required since v1.1.0)"
+          # (the workflow runs at the tag's SHA == GITHUB_SHA; compare below in bash)
+          Path("/tmp/pinned_sha").write_text(pinned_sha)
+          # 2) the deterministic source archive matches its pin
+          arc = ((m.get("source") or {}).get("archive") or {})
+          arc_path = mdir / arc.get("path", "")
+          assert arc_path.is_file(), f"source archive {arc_path} missing from the manifest dir"
+          got = hashlib.sha256(arc_path.read_bytes()).hexdigest()
+          assert got == arc.get("sha256"), f"source archive hash mismatch: {got} != {arc.get('sha256')}"
+          print(f"source archive OK: {arc['path']} ({got[:16]}...)")
+          # 3) the committed SBOM matches the manifest pin (swapping the
+          #    SBOM would break the publisher signature)
+          sbom_pin = m.get("sbom") or {}
+          sbom_path = mdir / "uaeg-sbom.cdx.json"
+          assert sbom_path.is_file(), "committed SBOM missing from the manifest dir"
+          got = hashlib.sha256(sbom_path.read_bytes()).hexdigest()
+          assert got == sbom_pin.get("sha256"), f"SBOM hash mismatch vs manifest pin: {got}"
+          sbom = json.loads(sbom_path.read_text())
+          libs = [c for c in sbom["components"] if c["type"] == "library"]
+          assert len(libs) >= 10, f"SBOM incomplete: only {len(libs)} libraries"
+          assert sbom.get("dependencies"), "SBOM lacks the dependency graph"
+          print(f"SBOM OK: {len(libs)} libraries, pinned into the signed manifest")
+          PY
+          PINNED="$(cat /tmp/pinned_sha)"
+          if [ "$PINNED" != "$GITHUB_SHA" ]; then
+            echo "::error::manifest pins commit $PINNED but the tag points at $GITHUB_SHA - the tag does not match the signed manifest"
+            exit 1
+          fi
+          echo "source pin OK: tag == signed manifest commit $GITHUB_SHA"
+
       - name: Stage the release assets (versioned updater name, sha256 sidecars)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          MDIR="release/manifests/v${VERSION}"
           mkdir -p dist
           cp install.sh dist/install.sh
           cp upgrade.sh dist/upgrade.sh
           cp updater.sh "dist/uaeg-updater-${VERSION}.sh"
-          cp "release/manifests/v${VERSION}/uaeg-manifest.json" dist/uaeg-manifest.json
-          cp "release/manifests/v${VERSION}/uaeg-manifest.json.sig" dist/uaeg-manifest.json.sig
-          cp "release/manifests/v${VERSION}/install.sh.sha256" dist/install.sh.sha256
-          cp "release/manifests/v${VERSION}/upgrade.sh.sha256" dist/upgrade.sh.sha256
-          cp "release/manifests/v${VERSION}/uaeg-updater-${VERSION}.sh.sha256" "dist/uaeg-updater-${VERSION}.sh.sha256"
-          # A5 (enterprise program 2026-12-13): the release carries a
-          # CycloneDX SBOM generated from the SAME pyproject.toml the CI
-          # SBOM gate validated for this exact SHA (a software bill of
-          # materials for the published artifact set).
-          python3 release/make_sbom.py --out dist/uaeg-sbom.cdx.json
+          cp "${MDIR}/uaeg-manifest.json" dist/uaeg-manifest.json
+          cp "${MDIR}/uaeg-manifest.json.sig" dist/uaeg-manifest.json.sig
+          cp "${MDIR}/install.sh.sha256" dist/install.sh.sha256
+          cp "${MDIR}/upgrade.sh.sha256" dist/upgrade.sh.sha256
+          cp "${MDIR}/uaeg-updater-${VERSION}.sh.sha256" "dist/uaeg-updater-${VERSION}.sh.sha256"
+          # P1-1 (enterprise re-audit 2026-12-13): the deterministic source
+          # archive - the fresh-install path downloads THIS asset and verifies
+          # it against the signed manifest instead of GitHub's auto-generated
+          # (unsigned) archive.
+          cp "${MDIR}/uaeg-${VERSION}.tar.gz" "dist/uaeg-${VERSION}.tar.gz"
+          ( cd dist && sha256sum "uaeg-${VERSION}.tar.gz" > "uaeg-${VERSION}.tar.gz.sha256" )
+          # A5 + re-audit: the COMPLETE CycloneDX SBOM committed with the
+          # manifest (its hash is pinned INSIDE the signed manifest - an
+          # attacker cannot swap the SBOM without breaking the signature).
+          cp "${MDIR}/uaeg-sbom.cdx.json" dist/uaeg-sbom.cdx.json
           ( cd dist && sha256sum uaeg-sbom.cdx.json > uaeg-sbom.cdx.json.sha256 )
           # Verify the sidecars actually pass against the staged bytes.
           ( cd dist && sha256sum -c install.sh.sha256 && sha256sum -c upgrade.sh.sha256 \
             && sha256sum -c "uaeg-updater-${VERSION}.sh.sha256" \
+            && sha256sum -c "uaeg-${VERSION}.tar.gz.sha256" \
             && sha256sum -c uaeg-sbom.cdx.json.sha256 )
           ls -la dist/
 
@@ -111,8 +159,9 @@ jobs:
           - \`install.sh\` + \`.sha256\` — verified one-line installer (docs/INSTALL.md, Option B). Pins $GITHUB_REF_NAME.
           - \`upgrade.sh\` + \`.sha256\` — the PERMANENT upgrade bootstrap: download ONCE, reuse for every future release (\`sudo bash upgrade.sh\`; docs/UPGRADE_CONTRACT.md, contract v3).
           - \`uaeg-updater-${VERSION}.sh\` + \`.sha256\` — the versioned safe-upgrade updater (fetched and verified automatically by the bootstrap).
-          - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-5 since v1.0.0 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed).
-          - \`uaeg-sbom.cdx.json\` + \`.sha256\` — CycloneDX 1.5 software bill of materials generated from the tagged tree's pyproject.toml (A5 supply-chain control).
+          - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-5 since v1.0.0 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed). Since $GITHUB_REF_NAME the manifest also pins the exact source commit (git_sha) and the source archive hash.
+          - \`uaeg-${VERSION}.tar.gz\` + \`.sha256\` — the DETERMINISTIC source archive (git archive); fresh installs fetch and verify THIS archive against the signed manifest instead of the auto-generated GitHub archive.
+          - \`uaeg-sbom.cdx.json\` + \`.sha256\` — COMPLETE CycloneDX 1.5 software bill of materials: full runtime closure (transitive dependencies with resolved versions, licenses, content hashes, dependency graph). Its SHA-256 is pinned inside the signed manifest.
 
           One-time setup for existing installations:
           \`\`\`bash
@@ -128,6 +177,7 @@ jobs:
             dist/upgrade.sh dist/upgrade.sh.sha256 \
             "dist/uaeg-updater-${VERSION}.sh" "dist/uaeg-updater-${VERSION}.sh.sha256" \
             dist/uaeg-manifest.json dist/uaeg-manifest.json.sig \
+            "dist/uaeg-${VERSION}.tar.gz" "dist/uaeg-${VERSION}.tar.gz.sha256" \
             dist/uaeg-sbom.cdx.json dist/uaeg-sbom.cdx.json.sha256
 
       - name: Smoke-check the documented download URLs
@@ -138,8 +188,10 @@ jobs:
           sleep 5  # allow the asset URLs to propagate
           for f in install.sh install.sh.sha256 upgrade.sh upgrade.sh.sha256 \
                    "uaeg-updater-${VERSION}.sh" "uaeg-updater-${VERSION}.sh.sha256" \
-                   uaeg-manifest.json uaeg-manifest.json.sig; do
+                   "uaeg-${VERSION}.tar.gz" "uaeg-${VERSION}.tar.gz.sha256" \
+                   uaeg-manifest.json uaeg-manifest.json.sig \
+                   uaeg-sbom.cdx.json uaeg-sbom.cdx.json.sha256; do
             gh release view "$GITHUB_REF_NAME" --json assets --jq ".assets[].name" | grep -qx "$f" \
               || { echo "::error::asset $f missing from release $GITHUB_REF_NAME"; exit 1; }
           done
-          echo "release $GITHUB_REF_NAME published with all eight documented assets"
+          echo "release $GITHUB_REF_NAME published with all documented assets (installer suite + signed manifest + source archive + SBOM)"
