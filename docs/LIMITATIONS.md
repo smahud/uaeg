@@ -69,13 +69,17 @@ Read it before trusting the gateway with anything important.
 12. **Self-signed certificates are rejected by most hosted clients.** Self-signed mode is
     for local testing only. Real deployments need a domain plus certbot, or trusted manual
     certificates (FR-017, [CONFIGURATION.md](./CONFIGURATION.md#tls-modes)).
-13. **Background-job output files are not size-capped.** Since v0.3.3 the audit log
-    (`exec_logs`) is trimmed at startup to the newest 20,000 rows, but the stdout/stderr
-    files a background job writes to `/var/lib/uaeg/jobs/<id>/` have no quota: a
-    command like `yes > /dev/stdout` in background mode grows the file until disk runs
-    out (synchronous `shell_exec` output IS capped at 1 MiB/stream). Operators can
-    monitor the jobs view and cancel such jobs; a future release may add a configurable
-    per-job cap.
+13. **Background-job output files are capped, but raw output is not rewritten.**
+    Since the 2026-12-13 hardening round, per-stream on-disk output is capped at
+    `exec.max_job_output_bytes` (default 64 MiB): when a job produces more, the shim stops
+    appending, drains the rest so the command never blocks, and records a
+    `<stream>.truncated` marker — a runaway `yes > /dev/stdout` background job can no
+    longer fill the disk. Total artifact storage is additionally bounded by
+    `exec.max_total_job_bytes` (default 4 GiB) and the retention policy (14 days / 400
+    finalized jobs, enforced hourly). The cap means the file stops growing — the bytes
+    produced before the cap stay on disk verbatim; a job that needs full output should
+    redirect to a file it manages itself. Synchronous `shell_exec` output is capped at
+    1 MiB/stream in memory.
 
 ## Explicitly out of scope (PRD section 16)
 

@@ -115,6 +115,19 @@ restarts UAEG through whichever init system is present.
 
 ## Verified behaviors per family
 
+Evidence levels used below (they are NOT interchangeable — a family is
+never described as validated on real hardware when only CI or container
+evidence exists):
+
+- **CI** — exercised by the required GitHub Actions jobs on every push.
+- **CI container** — exercised inside a digest-pinned container in CI.
+- **Real VPS** — executed on a dedicated host per the acceptance runbook,
+  with recorded evidence. **No family currently holds real-VPS validation
+  for v1.1.0**; the Debian 13 leg is the sole initial production-acceptance
+  target and is pending (see `report/V3_PLATFORM_ACCEPTANCE.md`, BLOCKED).
+- **Production-validated** — operated in a real deployment after release.
+  v1.1.0 has not shipped; no family holds this status.
+
 | Capability | Debian | RHEL | Alpine |
 |------------|:------:|:----:|:------:|
 | Fresh install + service registration | CI (contract suite) | CI container (os-support tests) | CI container (os-support tests) |
@@ -122,6 +135,10 @@ restarts UAEG through whichever init system is present.
 | Portable version comparator (no GNU `sort -V`) | tested | tested | tested (busybox) |
 | systemd-run transient scopes (background jobs survive restarts) | tested | present (systemd) | absent — jobs run in the legacy detached mode with a loud warning |
 | `systemctl`-free operation | n/a | n/a | full (`rc-service`/`rc-update`) |
+
+The "Full" status in the matrix above means: the installer supports the
+family and its behaviors are locked by CI / CI-container evidence. It
+does not mean the family is validated on a real VPS or in production.
 
 Known family-specific notes:
 

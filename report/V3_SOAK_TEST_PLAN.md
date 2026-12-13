@@ -30,9 +30,14 @@ fire on the staging host).
 ## 3. Monitored metrics (every 5 min, timestamped JSONL)
 
 RSS, fd count, child process count of the server; active jobs / open
-sessions; DB file + WAL size; job-storage bytes; disk free; request
-latency + errors; health status; TLS expiry status; audit-log rows;
-daily `uaeg doctor --json` snapshots.
+sessions; DB file + WAL size; job-storage bytes + `.truncated` marker
+count; disk free; request latency + errors; health status; TLS expiry
+status; audit-log rows; daily `uaeg doctor --json` snapshots. The
+per-kind REQUEST ATTEMPT counts (health / MCP / jobs / PTY / long-shell)
+are persisted in the driver state and are the error budget's
+denominator. `sessions.jsonl` records the long-lived shell lifecycle
+(open/close attribution) and `restarts.jsonl` records every observed
+server restart with its reconciliation evidence.
 
 ## 4. Acceptance criteria (machine-checked by the driver's evaluator)
 
@@ -48,21 +53,44 @@ daily `uaeg doctor --json` snapshots.
 A soak is **PASS only after the FULL 14 days have elapsed**; any earlier
 state is IN PROGRESS (the evaluator enforces this and exits 2).
 
-## 5. Harness (SHIPPED — the difference from the prior plan)
+## 5. Harness (SHIPPED, closure-round revision 2026-12-14)
 
 `tests/soak_driver.py` implements this plan end-to-end:
 
 - workload scheduler per §2 (with jitter), real MCP client, real PTY
-  cycles, long-lived idle shells;
+  cycles, and a long-lived population of 3 ACTIVE shells (periodic
+  keepalive input refreshes their idle clock) + 2 deliberately IDLE
+  shells (never touched by the client), so the sweep both fires on the
+  idle ones and demonstrably leaves the active ones alone;
+- **TLS verification is never disabled**: the driver pins its trust
+  anchor to the server's own certificate (default
+  `<data-dir>/tls/self-signed.crt`, override with `--tls-ca`), fails
+  closed when no anchor can be resolved, and records the anchor's
+  SHA-256 in the soak state. Hostname checking is off (the anchor IS the
+  pinned identity); chain/anchor verification is mandatory;
+- a health sample is written for EVERY attempt (transport failures
+  included, status 0), so server outages appear as consecutive bad
+  samples and driver downtime as sample gaps - never conflated;
+- per-kind attempt counters persisted in the state file: the §4.8 error
+  budget divides by REAL ATTEMPTS, and driver-level errors count in the
+  numerator;
 - metrics recorder per §3 (`process.jsonl`, `storage.jsonl`,
-  `health.jsonl`, `errors.jsonl`, `days.jsonl`);
+  `health.jsonl`, `errors.jsonl`, `days.jsonl`, `sessions.jsonl`,
+  `restarts.jsonl`);
 - resumable state: re-running continues the SAME soak and records the
-  interruption gap (§6);
+  interruption gap (§6); the long-shell registry and attempt counters
+  survive driver restarts; expired session identifiers are pruned from
+  the registry on closure;
 - `--evaluate` implements §4 verbatim (exit 0 PASS / 1 FAIL / 2 IN
-  PROGRESS).
+  PROGRESS), now including criteria #4 (job-storage cap + markers), #5
+  (restart recovery ≤ 30 s), #6 (restart reconciliation: zero stale
+  rows per restart) and #7 (idle closures within 24 h + 1 h; active
+  shells never closed while the server was healthy).
 
 Run ON the staging host from a checkout (`pip install -e ".[dev]"` for
-httpx):
+httpx). The self-signed anchor resolves automatically from the service's
+data directory; on certbot/manual deployments pass the deployed chain
+explicitly (the driver refuses to run without a verifiable anchor):
 
     python3 tests/soak_driver.py \
         --base-url https://127.0.0.1:3902 \
@@ -70,11 +98,13 @@ httpx):
         --data-dir /var/lib/uaeg \
         --metrics-dir /var/lib/uaeg-soak \
         --duration-days 14
+        # add: --tls-ca /etc/letsencrypt/live/<host>/fullchain.pem (certbot)
+        # add: --jobs-cap-bytes <exec.max_total_job_bytes as configured>
 
-Functional smoke test against a live server (this session): PASS —
-health/MCP/job/PTY workload executed, all metric files written, state
-persisted, evaluator correctly reports IN PROGRESS before any duration
-elapses.
+Regression coverage for the harness itself (28 unit + 1 real-server e2e
+test, `tests/test_unit_soak_driver.py` / `tests/test_e2e_soak_driver.py`)
+runs in CI on every push; the prior round's "functional smoke" claim is
+now backed by executable tests instead of session evidence.
 
 ## 6. Interruption / resume policy
 

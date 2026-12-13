@@ -15,13 +15,24 @@ a PASS.
 ## 2. Readiness (what changed this round)
 
 The prior round's plan claimed a prepared driver that did not exist
-(reconciliation finding A7). This round SHIPS it:
+(reconciliation finding A7). The V3 round SHIPPED it; the closure round
+(2026-12-14) revalidated the harness against its own contract and fixed
+six defects the V3 round had shipped with (disabled TLS verification,
+health transport errors escaping the recorder, a wrong error-budget
+denominator, driver errors invisible to the evaluator, a long-lived PTY
+workload that did not match the plan, and expired session identifiers
+lingering in driver state — plus the evaluator's unimplemented §4
+criteria #4/#5/#6/#7). Details: the harness revision in
+[V3_SOAK_TEST_PLAN.md](V3_SOAK_TEST_PLAN.md) §5 and
+[FINAL_CHANGE_SUMMARY.md](FINAL_CHANGE_SUMMARY.md). The harness now has
+executable regression coverage (28 unit + 1 real-server e2e test) in CI.
 
 - `tests/soak_driver.py` — workload, metrics, resume policy and the
   acceptance evaluator, exactly per [V3_SOAK_TEST_PLAN.md](V3_SOAK_TEST_PLAN.md).
 - Functional smoke test against a live server: PASS (workload executed,
   metric files written, evaluator correctly refuses to judge before the
-  duration elapses).
+  duration elapses) — now locked by
+  `tests/test_e2e_soak_driver.py` instead of session-only evidence.
 
 The remaining prerequisite is infrastructure, not engineering.
 

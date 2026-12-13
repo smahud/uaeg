@@ -280,6 +280,14 @@ The installer must configure or verify network-level restrictions so the dashboa
 
 If the server has no suitable private interface, default to loopback and require explicit network configuration.
 
+> **Implementation status (v1.1.0, synchronized 2026-12-14):** the shipped product is
+> STRICTER than this MVP requirement. Since v0.3.0 the dashboard has a native password
+> login (`sudo uaeg pass`), and since the 2026-12-13 audit (finding F1) ANY non-loopback
+> bind requires a password — or the explicit, discouraged
+> `dashboard.allow_lan_no_password` opt-out — or the service refuses to start (fail
+> closed). The legacy passwordless mode survives only on loopback binds and behind the
+> explicit opt-in; see [SECURITY.md](./SECURITY.md) and [CONFIGURATION.md](./CONFIGURATION.md#dashboard-authentication-and-network-access).
+
 ### FR-016 — Dashboard Features
 
 Provide five sections:
@@ -338,6 +346,12 @@ MCP listener: public HTTPS, bearer authentication required.
 Dashboard listener: private LAN or loopback HTTP, network restricted, no application login.
 
 The dashboard and MCP listener must not accidentally share a public unauthenticated administrative route.
+
+> **Implementation status (v1.1.0, synchronized 2026-12-14):** no unauthenticated
+> administrative route exists on any bind — non-loopback binds require a password
+> (fail closed, see the FR-015 note), and a public dashboard bind additionally requires
+> HTTPS. The MCP listener is TLS-mandatory with bearer auth ahead of all protocol
+> handling.
 
 ## 12. Reliability
 
