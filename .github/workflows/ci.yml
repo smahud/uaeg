@@ -48,7 +48,10 @@ jobs:
         run: python -m pytest tests/test_unit_*.py tests/test_dashboard_auth.py tests/test_installer_cli_contract.py -v
 
       - name: Run end-to-end smoke tests (real TLS + MCP protocol)
-        run: python -m pytest tests/test_e2e_smoke.py -v
+        # test_e2e_soak_driver.py is listed EXPLICITLY (the CI-1 lesson):
+        # e2e files are never picked up by a glob - the soak driver's
+        # real-server paths (S1-S6) must run on every push.
+        run: python -m pytest tests/test_e2e_smoke.py tests/test_e2e_soak_driver.py -v
 
       - name: Run end-to-end dashboard auth tests (login, HTTPS, public bind)
         run: python -m pytest tests/test_e2e_dashboard_auth.py tests/test_e2e_hardening.py -v
