@@ -1,0 +1,18 @@
+12:21:10Z | === UAEG local DR cycle (backup -> destroy -> restore -> verify) ===
+12:21:10Z | environment: Python 3.12.16, isolated dirs under /tmp/uaeg-dr.3h4QWy
+12:21:10Z | step 1: create state (1 agent key + 1 completed job row)
+12:21:10Z |   created key: k-03e6eb4ab94c active
+12:21:10Z |   inserted job row job-dr-1 (completed, exit 0)
+12:21:10Z |   integrity: ok
+12:21:10Z | step 2: uaeg db backup --out backup.db
+backup OK: /tmp/uaeg-dr.3h4QWy/backup.db (65536 bytes, integrity verified)
+12:21:10Z | step 3: verify the BACKUP file independently
+12:21:10Z |   backup quick_check: ok
+12:21:10Z |   backup keys: k-03e6eb4ab94c:active
+12:21:10Z | step 4: DESTROY the live database (uaeg.db + WAL/SHM)
+12:21:10Z |   destroyed (uaeg.db absent)
+12:21:10Z | step 5: restore the verified backup to the live path
+12:21:10Z |   restored
+12:21:10Z | step 6: verify restored state
+12:21:10Z |   keys=k-03e6eb4ab94c:active job_dr_1=completed/exit0 quick_check=ok
+12:21:10Z | CYCLE: PASS - a backup is only valid after a restore has been tested
