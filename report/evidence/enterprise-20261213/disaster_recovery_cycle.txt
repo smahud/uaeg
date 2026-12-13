@@ -1,0 +1,12 @@
+=== DISASTER RECOVERY EVIDENCE: backup -> destroy -> restore -> verify ===
+timestamp : 2026-12-13T07:15:07Z
+repo SHA  : 32a33fd (working tree)
+python    : 3.12.16
+[1] original DB: 1 active key(s), quick_check=ok
+[2] 'uaeg db backup' rc=0: backup OK: /tmp/dr-test/backup.db (65536 bytes, integrity verified)
+[3] backup quick_check: ok
+[4] live database DESTROYED (uaeg.db removed)
+[5] backup restored to the live path
+[6] restored DB: keys identical=True, key status=['active'], job row status=completed, quick_check=ok
+
+DISASTER RECOVERY CYCLE: PASS

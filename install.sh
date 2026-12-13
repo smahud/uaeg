@@ -1204,12 +1204,24 @@ Recovery:
   # loudly stated).
   rel_tag="v${VERSION#v}"
   manifest_json="$TMP_SRC/manifest.json" manifest_sig="$TMP_SRC/manifest.json.sig"
+  # Materialize the embedded keyring for verification: the bootstrap mode
+  # writes it under BOOTSTRAP_WORK, but this STANDALONE path runs before
+  # bootstrap mode ever initializes it (verify_manifest_signature reads
+  # "$BOOTSTRAP_WORK/trusted"/*.pub - an empty glob would fail CLOSED, but
+  # with a confusing message; make the trusted dir explicit here).
+  STANDALONE_TRUSTED="$TMP_SRC/trusted"
+  mkdir -p "$STANDALONE_TRUSTED"
+  printf '%s\n' "$_TRUSTED_KEY_1" > "$STANDALONE_TRUSTED/1.pub"
+  printf '%s\n' "$_TRUSTED_KEY_2" > "$STANDALONE_TRUSTED/2.pub"
+  printf '%s\n' "$_TRUSTED_KEY_3" > "$STANDALONE_TRUSTED/3.pub"
+  printf '%s\n' "$_TRUSTED_KEY_4" > "$STANDALONE_TRUSTED/4.pub"
+  printf '%s\n' "$_TRUSTED_KEY_5" > "$STANDALONE_TRUSTED/5.pub"
   say "fetching the signed release manifest for $rel_tag"
   if curl -fsSL --max-time 120 -o "$manifest_json" \
        "$RELEASE_DOWNLOAD_BASE/$rel_tag/uaeg-manifest.json" \
      && curl -fsSL --max-time 120 -o "$manifest_sig" \
        "$RELEASE_DOWNLOAD_BASE/$rel_tag/uaeg-manifest.json.sig"; then
-    if ! verify_manifest_signature "$manifest_json" "$manifest_sig"; then
+    if ! BOOTSTRAP_WORK="$TMP_SRC" verify_manifest_signature "$manifest_json" "$manifest_sig"; then
       die "RELEASE MANIFEST SIGNATURE INVALID for $rel_tag.
 The manifest is not signed by ANY trusted UAEG release key - the source
 fetch is refused. Nothing was executed or changed."
@@ -1227,7 +1239,7 @@ ver = m.get("version", "")
 if path and sha and isinstance(size, int) and path.endswith(".tar.gz"):
     print(path, sha, size, ver)
 PY
-)
+) || true
     if [[ -n "${SRC_ARCHIVE_PATH:-}" && -n "${SRC_ARCHIVE_SHA:-}" && "$SRC_ARCHIVE_VER" == "$VERSION" ]]; then
       say "downloading the signed source archive: $SRC_ARCHIVE_PATH"
       # Neutral local name: the extraction target dir below is located via

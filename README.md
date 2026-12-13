@@ -262,6 +262,16 @@ keep running on the platform. The agent must explicitly call UAEG tools for VPS 
 | [docs/LIMITATIONS.md](docs/LIMITATIONS.md) | Honest list of known limitations and out-of-scope items |
 | [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | AT-01..AT-19 acceptance runbook for a real VPS |
 | [docs/PRD.md](docs/PRD.md) | Product requirements (authoritative spec) |
+| [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md) | Production deployment guide: dedicated-VPS requirement, ports, TLS, firewall, dashboard exposure, post-install verification |
+| [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) | Operator runbook: service lifecycle, health monitoring, key management, certificate renewal, storage and retention |
+| [docs/SECURITY_OPERATIONS.md](docs/SECURITY_OPERATIONS.md) | Security regime: key lifecycle, dashboard credentials, anomaly monitoring, audit-trail integrity limits |
+| [docs/BACKUP_AND_RESTORE.md](docs/BACKUP_AND_RESTORE.md) | Backup scope, online DB backups, provider snapshots, tested-restore requirement, RPO/RTO targets |
+| [docs/DISASTER_RECOVERY.md](docs/DISASTER_RECOVERY.md) | Recovery scenarios with exact commands: VPS loss, DB corruption, failed upgrade, credential compromise |
+| [docs/UPGRADE_AND_ROLLBACK.md](docs/UPGRADE_AND_ROLLBACK.md) | Operator upgrade guide: the verified chain, update/repair/rollback commands, preservation and verification guarantees |
+| [docs/MONITORING_AND_ALERTING.md](docs/MONITORING_AND_ALERTING.md) | Observability: health endpoints, doctor diagnostics, log inventory, alert recommendations, log forwarding |
+| [docs/CAPACITY_PLANNING.md](docs/CAPACITY_PLANNING.md) | Resource model, storage growth, concurrency limits and their config keys, pressure symptoms |
+| [docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md) | Incident playbooks with exact commands, severity classification, escalation template |
+| [docs/PRODUCTION_ACCEPTANCE.md](docs/PRODUCTION_ACCEPTANCE.md) | Production acceptance checklist: gates, commands, pass criteria, sign-off table |
 
 ## Security and limitations
 

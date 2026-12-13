@@ -1,50 +1,55 @@
-# Release Verification — v0.4.1
+# RELEASE VERIFICATION — UAEG v1.1.0
 
-**Date:** 2026-11-09 · Tag `v0.4.1` (commit `fa08174`) · published by the
-Release workflow (run 42552993400, **success**) after CI on the same commit
-was fully green: Test matrix 3.11/3.12/3.13 + Install script smoke +
-Safe-upgrade contract suite — all five jobs `success` (run 42552989187).
+| Field | Value |
+|---|---|
+| Date | 2026-12-13 (UTC) |
+| Repository | https://github.com/smahud/uaeg |
+| Target release | v1.1.0 (version already at 1.1.0 in `pyproject.toml` / `src/uaeg/__init__.py`) |
+| Status | **ARTIFACTS PREPARED & REPRODUCIBLE — PUBLICATION BLOCKED AT THE SIGNING GATE** |
 
-**Independent post-publication verification — strictly from the public
-URLs** (`report/evidence/published_asset_e2e_v041.txt`):
+## 1. What is prepared and verified (this session)
 
-1. `releases/latest` → `v0.4.1`; all **8 documented assets** present
-   (install.sh + sha256, upgrade.sh + sha256, uaeg-updater-0.4.1.sh +
-   sha256, uaeg-manifest.json + sig).
-2. Every sha256 sidecar verifies against the downloaded bytes.
-3. Manifest Ed25519 signature: **fails with the old key 3** (documented
-   rotation refusal) and **verifies with `uaeg-release-4`**; manifest
-   version 0.4.1; updater interface 1; asset hashes match.
-4. `releases/latest/download/install.sh` (the URL used by the recovery
-   runbook and by TROUBLESHOOTING §13) is **byte-identical to the v0.4.1
-   asset** and pins `UAEG_RELEASE_VERSION="0.4.1"`.
-5. Fresh install with the PUBLISHED installer (isolated dirs, no root):
-   rc 0, v0.4.1 deployed; `uaeg version` → 0.4.1; served from the
-   installed location: `/healthz` OK (v0.4.1), MCP `initialize` with a
-   bearer key returns `serverInfo UAEG 0.4.1`, dashboard `/login` 200 on
-   its effective (loopback) bind.
-6. Production (external, unmodified): MCP `:3902` healthy at v0.4.0
-   (401 without key), dashboard `:3903` refused — the operator runbook
-   `PRODUCTION_RECOVERY_V041.md` is the remaining action (its step-1 URLs
-   are verified above).
+| Artifact | Producer | Verified |
+|---|---|---|
+| Complete CycloneDX 1.5 SBOM (33 libraries + app + python; resolved versions, licenses, content hashes, dependency graph) | `release/make_sbom.py` v2 | YES — dry-run executed; self-check OK; sample archived at `report/evidence/enterprise-20261213/sbom_v2_sample.json` (sha256 `5bceae5e…`) |
+| Deterministic source archive (`uaeg-1.1.0.tar.gz`, git archive of HEAD) | `release/make_release.py` | YES — dry-run produced the archive (sha256 `6930557c…`) |
+| Manifest with full pinning: updater + install.sh/upgrade.sh hashes + **source.git_sha + source.archive + sbom.sha256** | `release/make_release.py` | YES — dry-run manifest verified field-by-field (git_sha `32a33fd0…`) |
+| Release workflow (exact-SHA CI gate, manifest verification, source-archive + SBOM assets, asset smoke-check) | `.github/workflows/release.yml` | UPDATED for the new asset set; runs on `v*` tag push |
+| Release gate verifier (12 required jobs, authoritative latest-run semantics) | `release/verify_release_gate.py` | unit-tested incl. negative matrix; job name updated for the new SBOM job |
 
-**Incident-closure evidence chain (all committed at the tag):**
+The unsigned staging directory from the dry run was **removed** after evidence capture: an unsigned manifest must never be committed as if releasable.
 
-- Root cause: `report/ROOT_CAUSE_ANALYSIS.md` — Insiden 3 (mutate-first
-  ordering + stale mixed checkout + no version-order check on `--repair`).
-- Reproduction with the PUBLISHED v0.4.0 assets: byte-exact production
-  error + rollback — `report/evidence/incident_repro_v041.txt`.
-- Fix proof: same stale checkout, v0.4.1 installer → **exit 5 before any
-  mutation**, installed tree + configuration byte-identical.
-- Regression pinning: T-53..T-57 (contract, 33 assertions) +
-  `tests/test_unit_regression_v041.py` (7) — in the green CI run above.
-- Suite totals at the tag: contract **290 PASS / 0 FAIL**; pytest
-  **125 unit + 32 e2e passed**.
+## 2. The signing gate (BLOCKED — exact operator action required)
 
-**Signing:** `uaeg-release-4` (rotation 3→4 per docs/BOOTSTRAP.md — the
-key-3 private key left the publisher's control at v0.4.0). Keyrings in the
-published install.sh/upgrade.sh trust all four keys; historical manifests
-v0.3.3/v0.3.5/v0.4.0 still verify with their own keys
-(`report/evidence/key_rotation_v041.txt`). The uaeg-release-4 private key
-must be moved to secure operator-only storage (handed over out-of-band,
-never committed).
+The Ed25519 **private** signing key is not available in this session (by design it never enters the repository). Publication of v1.1.0 requires the operator to run, on their signing machine:
+
+```bash
+git clone https://github.com/smahud/uaeg && cd uaeg
+git checkout <the release commit on main>
+python3 -m pip install -e .
+python3 release/make_sbom.py --out uaeg-sbom.cdx.json
+python3 release/make_release.py --key /path/to/uaeg-release-5.key --sbom uaeg-sbom.cdx.json
+# -> commit release/manifests/v1.1.0/ (manifest + .sig + archive + SBOM)
+git tag v1.1.0 <THE EXACT PINNED COMMIT - make_release prints it>
+git push origin main --tags
+```
+
+`make_release.py` self-verifies the signature against the committed public keyring and prints the pinned commit; the release workflow then re-verifies everything (exact-SHA CI gate, manifest signature, archive + SBOM hashes, tag == pinned commit) before `gh release create` publishes the asset set.
+
+## 3. Pre-publication gate checklist (state at the time of writing)
+
+| Requirement | Status |
+|---|---|
+| Full CI workflow green on the exact release SHA | PENDING the push of the final SHA (CI runs on push; verify via the run URL after push) |
+| Authoritative latest-run semantics | implemented + negative-tested |
+| All required artifacts present (installer suite, manifest+sig, source archive, SBOM+sidecars) | producers verified; publication by workflow |
+| Checksums + manifest signature verified | enforced by `release/verify_release.py` + the new P1-1 step |
+| SBOM complete (full closure, graph, pinned in manifest) | YES (33 libraries resolved incl. cryptography via pyjwt[crypto]) |
+| Security blockers closed | code-level: YES; independent pentest BLOCKED (see below) |
+| Acceptance tests (real VPS) | BLOCKED |
+| Soak (14 d) | BLOCKED |
+| Operator release approval | **NOT YET GIVEN** — required |
+
+## 4. Release decision
+
+**NO-GO for publication today.** Engineering content is complete and reproducible; publication waits on (a) the operator's signing action (§2), and per the master program's gates, (b) the external validation blockers (independent pentest, real-VPS acceptance, 14-day soak) and (c) explicit operator release approval. The operator may accept a CONDITIONALLY READY posture for a staging-profile deployment at their discretion — see `PRODUCTION_READINESS_DECISION.md`.

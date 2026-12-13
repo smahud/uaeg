@@ -542,8 +542,15 @@ def test_mcp_url_scheme_follows_dev_flag(env):
         os.environ["UAEG_DEV_INSECURE_HTTP"] = "1"
         assert cfg.mcp_url().startswith("http://")
     finally:
+        # Test isolation (enterprise re-audit 2026-12-13): when the flag was
+        # ABSENT before this test it must be REMOVED afterwards - restoring
+        # only the "old is not None" case left UAEG_DEV_INSECURE_HTTP=1 set
+        # globally and polluted every later test in custom file orderings
+        # (e.g. mcp_url IPv6 scheme assertions flipping to http://).
         if old is not None:
             os.environ["UAEG_DEV_INSECURE_HTTP"] = old
+        else:
+            os.environ.pop("UAEG_DEV_INSECURE_HTTP", None)
 
 
 # ======================================================================

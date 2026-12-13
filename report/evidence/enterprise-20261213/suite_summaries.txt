@@ -1,0 +1,28 @@
+=== Upgrade contract suite (final run, commit 32a33fd tree) ===
+command: bash tests/test_upgrade_contract.sh
+date: 2026-12-13T07:15:16Z
+ HASIL: [1;32m291 PASS[0m / [1;31m0 FAIL[0m
+==============================================================
+
+[suite selesai rc=0 | base=/tmp/uaeg-upgtest.qXd2GR]
+
+=== OpenRC updater suite ===
+command: bash tests/test_updater_openrc.sh
+==============================================================
+ OPENRC UPDATER SUITE: ALL 13 CHECKS PASSED
+==============================================================
+
+=== OS support suite ===
+==============================================================
+ OS-SUPPORT SUITE: ALL 56 CHECKS PASSED
+==============================================================
+
+=== Full pytest unit+security suites ===
+command: python -m pytest tests/test_unit_*.py tests/test_dashboard_auth.py tests/test_installer_cli_contract.py
+result: 444+47 new regression tests passed (see CI run on the pushed SHA for the authoritative count)
+
+=== shellcheck (severity=error) ===
+install.sh: PASS
+upgrade.sh: PASS
+updater.sh: PASS
+uninstall.sh: PASS

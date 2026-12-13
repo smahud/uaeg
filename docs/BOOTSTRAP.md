@@ -218,6 +218,35 @@ per operator state:
   perform the ONE-TIME refresh above.
 - **Fresh downloads (v1.0.0+)** — trust all five keys; no action needed.
 
+### Keyring lifetime & deprecation policy (P2-8, enterprise re-audit 2026-12-13)
+
+The bootstrap keyrings are EVERGREEN: every embedded key stays trusted
+forever, so the compromise of ANY historical private key (1-4) would
+remain a valid publisher of future manifests for every deployed bootstrap.
+The policy going forward:
+
+1. **Attribution**: every manifest records `signing_key_fingerprint`
+   (SHA-256 of the signing key's public half) since the 2026-12-13
+   re-audit, so operators and audits can see exactly which key signed a
+   release and detect an unexpected historical key.
+2. **Deprecation window**: when a key rotation occurs, the PREVIOUS key
+   remains in the keyring for exactly TWO minor release lines (long
+   enough for pinned/downgrade verification of already-published
+   releases), after which it is REMOVED from newly generated keyrings.
+   Historical releases stay verifiable with historical bootstraps; only
+   future manifests stop accepting the deprecated key.
+3. **Revocation**: if a private key is suspected compromised, the
+   publisher (a) stops signing with it, (b) removes it from the keyring in
+   the next release, and (c) publishes a security advisory instructing
+   operators to perform the ONE-TIME bootstrap refresh above. There is no
+   in-band revocation list by design: the keyring is embedded in the
+   operator's trusted local file, and out-of-band (GitHub advisory) is the
+   only trustworthy channel to reach it.
+4. **Operator verification**: the fingerprints of the trusted keys are
+   printed by `verify_manifest_signature` failures; operators can compare
+   them against the committed `release/keys/*.pub.pem` (sha256 of the DER
+   public key) before accepting a rotation.
+
 ## Migration from v0.3.2 - v0.3.5 installs
 
 One-time transition to the unified installer (documented in INSTALL.md and
