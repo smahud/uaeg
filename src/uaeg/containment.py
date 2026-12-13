@@ -254,6 +254,15 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
 
     for job in res["jobs"]:
         job_id = job["job_id"]
+        # N6 (final audit 2026-12-13): ``res`` was read BEFORE signalling; the
+        # server watcher can finalize the job in between. Never overwrite a
+        # final state with 'cancelled' (a completed job previously flipped
+        # back to cancelled with its exit code NULLed) - re-read and skip.
+        current = store.get_job(job_id)
+        if current is None or current.get("status") in (
+            "completed", "failed", "cancelled", "interrupted",
+        ):
+            continue
         # Mark cancelled BEFORE killing so the server watcher cannot race
         # the kill into 'interrupted'.
         store.update_job(job_id, "cancelled", exit_code=None, finished=True)
@@ -269,6 +278,13 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
             continue
         if pid:
             _kill_group(pid, grace_s=0.6)
+            # N6: prefer the shim's own exit record when it managed to write
+            # one before dying (mirrors cancel_job_standalone / in-server
+            # cancel): the real outcome beats the pessimistic 'cancelled'.
+            code = _read_exit_code(job_id)
+            if code is not None:
+                status = "completed" if code == 0 else "failed"
+                store.update_job(job_id, status, exit_code=code, finished=True)
         terminated_jobs += 1
 
     if terminated_sessions or terminated_jobs:
@@ -280,6 +296,18 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
         "terminated_sessions": terminated_sessions,
         "terminated_jobs": terminated_jobs,
     }
+
+
+def _read_exit_code(job_id: str) -> int | None:
+    """The shim's exit code, when its exit file exists (containment N6)."""
+    try:
+        from . import paths
+
+        return int(
+            (paths.jobs_dir() / job_id / "exit").read_text(encoding="ascii").strip()
+        )
+    except (OSError, ValueError):
+        return None
 
 
 def cancel_job_standalone(store: Store, job_id: str) -> dict[str, Any] | None:

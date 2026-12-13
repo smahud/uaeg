@@ -30,6 +30,7 @@ see everything.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -201,14 +202,31 @@ def register_tools(mcp: FastMCP, runtime: Runtime) -> None:
         # neither kill the command instantly nor pin an HTTP worker open
         # indefinitely (mirrors the job_wait clamp).
         timeout_s = min(max(timeout_s, 1.0), 3600.0)
-        result = await run_command(
-            command,
-            cwd=cwd,
-            env=env,
-            timeout_s=timeout_s,
-            max_output_bytes=runtime.config.exec.max_output_bytes,
-            shell=runtime.config.exec.shell,
-        )
+        # N1/N4 (final audit 2026-12-13): register the in-flight sync exec
+        # so revocation containment can terminate it, and record the audit
+        # row even when the request task is cancelled mid-execution
+        # (previously the execution vanished from the audit log and the
+        # detached root process kept running with no timeout).
+        registration = runtime.register_sync_exec(key.get("key_id") if key else None)
+        try:
+            result = await run_command(
+                command,
+                cwd=cwd,
+                env=env,
+                timeout_s=timeout_s,
+                max_output_bytes=runtime.config.exec.max_output_bytes,
+                shell=runtime.config.exec.shell,
+                on_spawn=registration.attach,
+            )
+        except asyncio.CancelledError:
+            _audit(
+                ctx, "shell_exec", "interrupted", meta,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                key=key,
+            )
+            raise
+        finally:
+            registration.release()
         duration_ms = int((time.monotonic() - started) * 1000)
         status = "timeout" if result.timed_out else ("ok" if result.exit_code == 0 else "error")
         _audit(

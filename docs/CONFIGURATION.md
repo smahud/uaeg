@@ -71,9 +71,10 @@ Defaults shown; the config file needs only the keys you want to change.
 | `public_host` | string | `"localhost"` | Host name or IP agents use to reach the MCP endpoint; used in the printed connection URL and as the self-signed certificate identity |
 | `mcp.bind` | string | `"0.0.0.0"` | Bind address of the public MCP listener |
 | `mcp.port` | integer | `3902` | Public MCP HTTPS port |
-| `dashboard.bind` | string | `"127.0.0.1"` | Dashboard bind address; a wildcard requires `dashboard.allow_public`, `dashboard.tls` and a password created with `uaeg pass` |
+| `dashboard.bind` | string | `"127.0.0.1"` | Dashboard bind address. A wildcard requires `dashboard.allow_public`, `dashboard.tls` and a password created with `uaeg pass`; any other non-loopback address requires a password (or the explicit `dashboard.allow_lan_no_password` opt-out) or the service refuses to start |
 | `dashboard.port` | integer | `3903` | Dashboard HTTP(S) port |
 | `dashboard.allow_public` | boolean | `false` | Explicit opt-in to bind the dashboard on all interfaces |
+| `dashboard.allow_lan_no_password` | boolean | `false` | Explicit opt-in for the LEGACY passwordless dashboard on a non-loopback (LAN) bind. Without it, any non-loopback `dashboard.bind` requires a password created with `uaeg pass` at startup (fail closed). Loopback binds are always exempt |
 | `dashboard.tls` | boolean | `false` | Serve the dashboard over HTTPS using the same certificate material as the MCP listener (`tls.mode`/`tls.cert`/`tls.key`). Required for public binds |
 | `dashboard.session_idle_timeout_s` | integer | `1800` | Dashboard login session expires after this many seconds without a request (minimum 60) |
 | `dashboard.session_absolute_timeout_s` | integer | `43200` | Hard cap on a dashboard session's total lifetime (>= idle timeout) |

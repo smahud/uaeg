@@ -16,6 +16,7 @@ import asyncio
 import os
 import signal
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -75,8 +76,15 @@ async def run_command(
     timeout_s: float = 120,
     max_output_bytes: int = 1_048_576,
     shell: str = "/bin/bash",
+    on_spawn: Callable[[int], None] | None = None,
 ) -> ExecResult:
-    """Run ``command`` and wait for completion (with timeout)."""
+    """Run ``command`` and wait for completion (with timeout).
+
+    ``on_spawn`` (N4, final audit 2026-12-13) is invoked synchronously with
+    the child pid right after a successful spawn, so callers can register
+    the process for revocation containment; it is best-effort and never
+    fails the execution.
+    """
     started = time.monotonic()
 
     full_env = os.environ.copy()
@@ -104,6 +112,12 @@ async def run_command(
             duration_ms=int((time.monotonic() - started) * 1000),
             error=f"failed to start command: {exc}",
         )
+
+    if on_spawn is not None:
+        try:
+            on_spawn(proc.pid)
+        except Exception:  # noqa: BLE001 - registration is best-effort
+            pass
 
     out_buf = _CappedBuffer(max_output_bytes)
     err_buf = _CappedBuffer(max_output_bytes)
@@ -142,8 +156,27 @@ async def run_command(
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except asyncio.TimeoutError:
                 pass
+    except asyncio.CancelledError:
+        # N1 (final audit 2026-12-13): the request task is being torn down
+        # (MCP client disconnect, service shutdown grace period). The
+        # wait_for timeout NEVER fires in this path, so without an explicit
+        # kill the root command - detached via start_new_session - would
+        # outlive the request with no timeout and no audit row. Kill the
+        # process group, reap it bounded, then re-raise so the caller
+        # unwinds (the tool layer records the audit row on the way out).
+        _kill_process_group(proc.pid)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+        raise
     finally:
-        await _drain()
+        # Bounded drain; a re-entrant cancellation during shutdown must not
+        # mask the exception we are propagating (N1).
+        try:
+            await _drain()
+        except asyncio.CancelledError:
+            pass
 
     duration_ms = int((time.monotonic() - started) * 1000)
     exit_code = None if timed_out else proc.returncode

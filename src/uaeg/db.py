@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS exec_logs (
     key_name    TEXT,
     tool        TEXT NOT NULL,
     meta        TEXT,           -- JSON: command, cwd, session_id, job_id, ...
-    status      TEXT NOT NULL,  -- ok | error | timeout | denied
+    status      TEXT NOT NULL,  -- ok | error | timeout | denied | interrupted (cancelled request) | contained (revocation)
     exit_code   INTEGER,
     duration_ms INTEGER,
     output_preview TEXT

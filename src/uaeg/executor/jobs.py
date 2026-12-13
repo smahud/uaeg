@@ -11,8 +11,10 @@ client disconnects and UAEG restarts. State on disk per job:
 In-memory watchers poll each running job's shim so the database reflects
 status/exit code promptly. On startup, ``reattach()`` reconciles persisted
 metadata with reality: dead pid + exit file  -> final state; dead pid + no
-exit file (e.g. reboot or SIGKILL) -> 'interrupted'; live pid -> still
-running and a watcher is re-attached.
+exit file (e.g. reboot or SIGKILL) -> 'interrupted'; live pid with a
+PROVABLE (pid_start stamp) identity -> still running and a watcher is
+re-attached (R-05: legacy unstamped rows and cross-boot rows are marked
+interrupted instead - an unprovable pid is never trusted).
 """
 
 from __future__ import annotations
@@ -304,6 +306,17 @@ class JobManager:
             self._scope_mode = self._probe_scope_support()
         return self._scope_mode
 
+    def ensure_scope_probe(self) -> None:
+        """N10 (final audit 2026-12-13): resolve the capability eagerly.
+
+        The server calls this at STARTUP inside a worker thread
+        (asyncio.to_thread): the probe runs ``systemd-run --scope true``
+        with a 10 s timeout, and previously it ran lazily - synchronously
+        on the event loop - inside the first background spawn(), where a
+        stalled systemd bus could freeze ALL request handling.
+        """
+        self._scope_supported()
+
     def _probe_scope_support(self) -> bool:
         """One-shot capability probe: can we create transient systemd scopes?
 
@@ -381,8 +394,18 @@ class JobManager:
 
         full_env = build_job_env(env, self.max_output_bytes)
 
-        out_f = open(job_dir / "stdout", "ab", buffering=0)
-        err_f = open(job_dir / "stderr", "ab", buffering=0)
+        # N5 (final audit 2026-12-13): both output files are opened under a
+        # guard - a failure of the SECOND open (EMFILE/ENOSPC) previously
+        # leaked the first fd and escaped as a raw OSError instead of a
+        # clean JobError.
+        out_f = None
+        try:
+            out_f = open(job_dir / "stdout", "ab", buffering=0)
+            err_f = open(job_dir / "stderr", "ab", buffering=0)
+        except OSError as exc:
+            if out_f is not None:
+                out_f.close()
+            raise JobError(f"failed to spawn background job: {exc}") from exc
         # Stamp the kernel boot id (B-4): after a reboot, pids are recycled and
         # pid-liveness alone could keep a dead job 'running' (or even aim
         # containment signals at an unrelated process). reattach() compares
@@ -480,6 +503,34 @@ class JobManager:
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
             raise JobError(f"job could not be recorded (database error): {exc}") from exc
+        # N8 (final audit 2026-12-13): close the revocation TOCTOU window.
+        # A key REVOKED between request authentication and this row insert
+        # must not get a new running job; re-check the status AFTER the row
+        # exists and unwind the spawn if the key is no longer active. A
+        # missing row is not treated as revocation (UAEG never deletes key
+        # rows; revocation sets status='revoked') - synthetic/operator-level
+        # ids therefore keep the historical behavior.
+        if key_id is not None:
+            row = self.store.get_key(key_id)
+            if row is not None and row.get("status") != "active":
+                log.warning(
+                    "job %s: key %s was revoked during job creation - "
+                    "unwinding the spawn",
+                    job_id, key_id,
+                )
+                self.store.update_job(job_id, "cancelled", finished=True)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+                raise JobError(
+                    "the key was revoked while the job was being created; "
+                    "the job was not started"
+                )
         # C3: stamp the shim's process start time next to the boot id so a
         # later restart can PROVE the pid still belongs to our shim (pid
         # recycling within the same boot makes liveness alone untrustworthy).
@@ -1018,10 +1069,18 @@ class JobManager:
         return counts
 
     async def shutdown(self) -> None:
-        """Stop watchers WITHOUT killing the detached jobs themselves."""
-        for runtime in list(self._runtime.values()):
-            if runtime.task:
-                runtime.task.cancel()
+        """Stop watchers WITHOUT killing the detached jobs themselves.
+
+        N9 (final audit 2026-12-13): cancelled watcher tasks are awaited
+        (gather, exceptions swallowed) so none of them is still executing
+        when the caller closes the store a moment later - a watcher inside
+        a DB call previously hit the closed connection as noise.
+        """
+        tasks = [r.task for r in list(self._runtime.values()) if r.task]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._runtime.clear()
 
 

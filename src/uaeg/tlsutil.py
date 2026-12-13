@@ -50,7 +50,9 @@ DEFAULT_DAYS = 397
 RENEWAL_WINDOW_DAYS = 30
 
 #: Generation must never hang the caller for long; openssl keygen for a
-#: 2048-bit RSA key takes well under a second on any supported platform.
+#: 3072-bit RSA key takes a few seconds at most on any supported platform
+#: (F7, final audit 2026-12-13: 2048 was below current recommendations; the
+#: trust model is pinned-fingerprint, so this is alignment, not urgency).
 OPENSSL_TIMEOUT_S = 60
 
 
@@ -178,7 +180,7 @@ def generate_self_signed(
     try:
         _run_openssl(
             [
-                "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+                "req", "-x509", "-newkey", "rsa:3072", "-sha256",
                 "-days", str(days), "-nodes",
                 "-subj", f"/CN={host}",
                 "-addext", f"subjectAltName={san}",

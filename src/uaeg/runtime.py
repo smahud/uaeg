@@ -8,15 +8,50 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import time
 from typing import Any
 
 from .config import Config
 from .db import Store
 from .executor.jobs import JobManager
-from .executor.pty import SessionManager
+from .executor.pty import SessionManager, _proc_start_time
 
 log = logging.getLogger("uaeg.runtime")
+
+
+class _SyncExec:
+    """N4 (final audit 2026-12-13): one in-flight synchronous shell_exec.
+
+    Registered with the Runtime while the command runs so revocation
+    containment can terminate it: previously only PTY sessions and
+    background jobs were contained, so a root command started just before
+    revocation kept running (up to the 3600 s server-side clamp) with the
+    revoked - i.e. presumably compromised - key.
+
+    ``attach(pid)`` is called (via run_command's on_spawn) with the child
+    pid and records the kernel start time; ``release()`` must run in a
+    finally when the execution ends.
+    """
+
+    __slots__ = ("runtime", "key_id", "pid", "pid_start", "active")
+
+    def __init__(self, runtime: "Runtime", key_id: str | None):
+        self.runtime = runtime
+        self.key_id = key_id
+        self.pid: int | None = None
+        self.pid_start: int | None = None
+        self.active = False
+
+    def attach(self, pid: int) -> None:
+        self.pid = pid
+        self.pid_start = _proc_start_time(pid)
+        self.active = True
+
+    def release(self) -> None:
+        """Remove the registration (call in a finally once the exec ends)."""
+        self.active = False
+        self.runtime._sync_execs.discard(self)
 
 
 class Runtime:
@@ -39,6 +74,16 @@ class Runtime:
             max_sessions=config.exec.max_sessions,
         )
         self.started_at = time.time()
+        # N4: live synchronous shell_execs, for revocation containment.
+        self._sync_execs: set[_SyncExec] = set()
+
+    def register_sync_exec(self, key_id: str | None) -> _SyncExec:
+        """Register an in-flight synchronous execution (N4). Call
+        ``registration.attach(pid)`` when the child exists and
+        ``registration.release()`` in a finally."""
+        reg = _SyncExec(self, key_id)
+        self._sync_execs.add(reg)
+        return reg
 
     # ------------------------------------------------------------------
     @property
@@ -159,7 +204,8 @@ class Runtime:
 
     async def terminate_key_resources(self, key_id: str) -> dict[str, int]:
         """Revocation containment (PRD FR-012): terminate every live PTY
-        session and running background job owned by the key.
+        session, running background job and in-flight synchronous execution
+        owned by the key.
 
         Called by the dashboard when a key is revoked (unless the operator
         explicitly opts out with keep_processes). The CLI revocation path
@@ -170,10 +216,12 @@ class Runtime:
         key_name = key.get("name") if key else None
         sessions = await self.sessions.close_by_key(key_id)
         jobs = await self.jobs.cancel_by_key(key_id)
-        if sessions or jobs:
+        sync_killed = self._kill_sync_execs_for(key_id)
+        if sessions or jobs or sync_killed:
             log.warning(
-                "containment for key %s: terminated %d session(s), %d job(s)",
-                key_id, sessions, jobs,
+                "containment for key %s: terminated %d session(s), %d job(s), "
+                "%d in-flight command(s)",
+                key_id, sessions, jobs, sync_killed,
             )
             try:
                 self.store.add_log(
@@ -181,14 +229,41 @@ class Runtime:
                     key_name=key_name,
                     tool="revocation",
                     status="contained",
-                    meta={"terminated_sessions": sessions, "terminated_jobs": jobs},
+                    meta={
+                        "terminated_sessions": sessions,
+                        "terminated_jobs": jobs,
+                        "terminated_sync_execs": sync_killed,
+                    },
                 )
             except Exception:  # noqa: BLE001 - auditing must never break execution
                 log.exception("containment audit write failed")
-        return {"terminated_sessions": sessions, "terminated_jobs": jobs}
+        return {
+            "terminated_sessions": sessions,
+            "terminated_jobs": jobs,
+            "terminated_sync_execs": sync_killed,
+        }
 
-    async def shutdown(self):
-        try:
-            await self.jobs.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
+    def _kill_sync_execs_for(self, key_id: str) -> int:
+        """N4: SIGKILL the process groups of in-flight sync shell_execs
+        owned by ``key_id``. Mirrors the jobs rule: a pid is only signalled
+        when its kernel start time still matches the recorded value (a
+        finished+reaped pid must never be signalled - pid recycling)."""
+        killed = 0
+        for reg in [r for r in self._sync_execs if r.active and r.key_id == key_id]:
+            reg.active = False
+            pid = reg.pid
+            if not pid:
+                continue
+            if reg.pid_start is None or _proc_start_time(pid) != reg.pid_start:
+                log.warning(
+                    "containment: in-flight command pid %s identity unproven "
+                    "- NOT signalling (pid recycling guard)",
+                    pid,
+                )
+                continue
+            try:
+                os.killpg(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        return killed

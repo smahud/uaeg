@@ -232,8 +232,12 @@ async def test_close_idle_sessions_closes_only_idle(env):
         mgr = SessionManager(store)
         idle = mgr.open(command="sleep 30", key_id="key-a", key_name="A")
         fresh = mgr.open(command="sleep 30", key_id="key-a", key_name="A")
-        # make the first session look abandoned
-        mgr.sessions[idle["session_id"]].last_activity = time.monotonic() - 10_000
+        # make the first session look abandoned (N2: the sweep metric is
+        # last_client_activity - the agent interaction clock, monotonic
+        # domain - not the child-output clock last_activity)
+        mgr.sessions[idle["session_id"]].last_client_activity = (
+            time.monotonic() - 10_000
+        )
         closed = mgr.close_idle_sessions(max_idle_s=3600)
         await asyncio.sleep(0.5)  # let the scheduled close run
         assert closed == 1

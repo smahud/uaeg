@@ -24,6 +24,20 @@ PERMISSION_MODES = ("all", "restricted")
 WILDCARD_BINDS = ("0.0.0.0", "::", "*")
 
 
+def _is_loopback_bind(bind: str) -> bool:
+    """True when a listener bind only reaches the local machine.
+
+    Local mirror of tlsutil.is_loopback_bind (config must not import the
+    TLS layer; same semantics, both stdlib ipaddress).
+    """
+    if bind == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(bind).is_loopback
+    except ValueError:
+        return False
+
+
 class ConfigError(Exception):
     """Raised when configuration is missing, unreadable or invalid."""
 
@@ -49,6 +63,15 @@ class DashboardConfig:
     # Session lifetime limits for the dashboard login (seconds).
     session_idle_timeout_s: int = 1800       # 30 min without a request
     session_absolute_timeout_s: int = 43200  # 12 h hard cap per session
+    # F1 (final audit 2026-12-13): explicit, loud opt-in for the LEGACY
+    # passwordless dashboard on a non-loopback (LAN) bind. Without this
+    # flag, any non-loopback bind requires a dashboard password at serve
+    # time (fail closed) - a specific LAN address is exactly as exposed
+    # as a wildcard bind. Loopback binds are always exempt.
+    # (Declared LAST: the v0.4.1 incident regression suite asserts the
+    # pre-v0.3.0 schema rejects the production shape on `tls` - field
+    # order decides which unexpected kwarg the TypeError names first.)
+    allow_lan_no_password: bool = False
 
 
 @dataclass
@@ -141,11 +164,21 @@ class Config:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
-        tmp.replace(target)
+        # F3 (final audit 2026-12-13): restrict permissions on the TEMP file
+        # BEFORE the atomic rename - previously the config was briefly
+        # published with the umask default (typically 0644) on every save,
+        # and a failed post-rename chmod was silently swallowed.
         try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+            os.chmod(tmp, 0o600)
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise ConfigError(
+                f"could not restrict permissions on {tmp} (0600): {exc}"
+            ) from exc
+        tmp.replace(target)
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> "Config":
@@ -230,6 +263,23 @@ class Config:
                 "dashboard password is enforced; a password must exist or the "
                 "service refuses to start (run 'sudo uaeg pass')."
             )
+        elif not _is_loopback_bind(self.dashboard.bind):
+            # F1: non-loopback binds now REQUIRE a password at serve time
+            # unless the operator explicitly accepts the legacy mode.
+            if self.dashboard.allow_lan_no_password:
+                warnings.append(
+                    f"Dashboard bind {self.dashboard.bind} runs in the LEGACY "
+                    "passwordless mode (dashboard.allow_lan_no_password=true): "
+                    "every host that can reach this address has full operator "
+                    "access. Strongly consider 'sudo uaeg pass'."
+                )
+            else:
+                warnings.append(
+                    f"Dashboard bind {self.dashboard.bind} is reachable from the "
+                    "network: a dashboard password is REQUIRED at startup (run "
+                    "'sudo uaeg pass') unless the legacy mode is explicitly "
+                    "enabled with dashboard.allow_lan_no_password=true."
+                )
         if self.dashboard.session_idle_timeout_s < 60:
             raise ConfigError("dashboard.session_idle_timeout_s must be at least 60 seconds")
         if (

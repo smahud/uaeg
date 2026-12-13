@@ -20,7 +20,7 @@ path*, never about containing the *agent*.
 | Key material at rest | Protected | Only SHA-256 verifiers are stored; the config file is mode 0600; plaintext secrets are never persisted or logged |
 | Unauthorized API use | Protected while the key stays secret | 256-bit CSPRNG keys, bearer auth checked on every request, immediate revocation (FR-005, FR-012) |
 | Anonymous public execution | Blocked | No valid bearer token, no MCP protocol handling — `401` before anything else |
-| Dashboard exposure | Mitigated by password login + network placement | Loopback/LAN bind by default; since v0.3.0 `sudo uaeg pass` enables a native password login (scrypt hash, server-side sessions, CSRF + Origin checks, per-IP lockout). A wildcard bind requires `allow_public` + `dashboard.tls` + a password or the service refuses to start; optional CIDR allowlist (FR-015, FR-018) |
+| Dashboard exposure | Mitigated by password login + network placement | Loopback bind by default; since v0.3.0 `sudo uaeg pass` enables a native password login (scrypt hash, server-side sessions, CSRF + Origin checks, per-IP lockout — IPv6 sources are throttled per /64). A wildcard bind requires `allow_public` + `dashboard.tls` + a password; since the 2026-12-13 final audit ANY non-loopback bind requires a password (or the explicit, discouraged `dashboard.allow_lan_no_password` opt-out) or the service refuses to start; optional CIDR allowlist (FR-015, FR-018) |
 | Host OS integrity | **Not protected** | An authenticated agent has full root: it can read/modify/delete anything, stop UAEG, rewrite firewall rules, or destroy the OS (FR-020) |
 | "Restricted" paths | **Not protected** | `restricted_paths` are advisory rules told to the agent; a root shell bypasses them trivially (FR-014) |
 | Secrets inside commands | Redacted in logs (best effort) | Command text persisted in the audit log, job/session metadata, dashboard previews, and journal lines has high-confidence secret shapes masked with `***REDACTED***` (see [below](#secret-redaction-in-logs)); raw job output files are not altered |
@@ -231,6 +231,22 @@ The CI pipeline that gates every release enforces:
   enforced and logins fail until the file is restored or `sudo uaeg pass` is
   run. Previously the dashboard reverted to the legacy unauthenticated mode
   mid-run — reachable by any agent, since agents run as root by design.
+- **Non-loopback dashboard binds require a password (2026-12-13 final
+  audit, F1).** A passwordless dashboard bound to a specific LAN address
+  (e.g. `192.168.1.10`) used to hand every network-adjacent host the full
+  operator API (agent-key creation = root execution) with no login. The
+  service now refuses to start for any non-loopback bind without a
+  password; the legacy behavior survives only behind the explicit
+  `dashboard.allow_lan_no_password=true` opt-in.
+- **In-flight synchronous commands are contained on revocation (2026-12-13
+  final audit, N4).** Revoking a key now also terminates its in-flight
+  synchronous `shell_exec` processes (previously only PTY sessions and
+  background jobs), with the same (boot_id, pid_start) identity proof
+  before any signal.
+- **Login throttling aggregates IPv6 sources per /64 (2026-12-13 final
+  audit, F2).** A public IPv6 bind previously gave an address-rotating
+  attacker a fresh failure budget per attempt; the lockout now engages
+  across the whole /64.
 - **Agent-side key scoping.** Sessions and background jobs are owned by the
   key that created them: cross-key read/input/close/cancel attempts are
   rejected, and `shell_sessions`/`job_list` return only the caller's entries.

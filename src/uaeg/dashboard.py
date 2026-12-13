@@ -738,13 +738,49 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
 
     app = Starlette(routes=routes)
     # Wrap explicitly so the order is unambiguous: CIDR allowlist (outermost,
-    # fail-closed network gate) -> login/session enforcement -> security
-    # response headers -> routes.
+    # fail-closed network gate - it rejects before any auth work runs) ->
+    # security response headers -> login/session enforcement -> routes.
+    # Response headers therefore cover auth-layer 401/403/302 responses too.
+    # F4 (final audit 2026-12-13): the CIDR middleware's OWN 403 responses
+    # never flow through the headers middleware, so they carry the same
+    # headers via _send_with_security_headers directly - the one response
+    # class that previously shipped without nosniff/CSP/XFO/no-store.
     app = _DashAuthMiddleware(app, auth)
     app = _SecurityHeadersMiddleware(app)
     if allowed_cidrs:
         app = _ClientCheckMiddleware(app, peer_allowed=_peer_allowed)
     return app
+
+
+_SECURITY_HEADERS = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; "
+                                  b"style-src 'unsafe-inline'; script-src 'unsafe-inline'"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"cache-control", b"no-store"),
+)
+
+
+def _send_with_security_headers(send):
+    """Wrap an ASGI ``send`` so the response start message carries the
+    dashboard security headers (shared by _SecurityHeadersMiddleware and
+    _ClientCheckMiddleware's direct 403 responses - F4)."""
+
+    async def send_with_headers(message):
+        if message["type"] == "http.response.start":
+            headers = list(message.get("headers") or [])
+            present = {name.lower() for name, _ in headers}
+            for name, value in _SECURITY_HEADERS:
+                # Never clobber an endpoint's own explicit header (the
+                # HTML routes already set no-store themselves).
+                if name not in present:
+                    headers.append((name, value))
+            message = dict(message)
+            message["headers"] = headers
+        await send(message)
+
+    return send_with_headers
 
 
 class _SecurityHeadersMiddleware:
@@ -769,14 +805,7 @@ class _SecurityHeadersMiddleware:
       every other endpoint as defense in depth.
     """
 
-    _HEADERS = (
-        (b"x-content-type-options", b"nosniff"),
-        (b"x-frame-options", b"DENY"),
-        (b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; "
-                                     b"style-src 'unsafe-inline'; script-src 'unsafe-inline'"),
-        (b"referrer-policy", b"no-referrer"),
-        (b"cache-control", b"no-store"),
-    )
+    _HEADERS = _SECURITY_HEADERS
 
     def __init__(self, app):
         self.app = app
@@ -786,20 +815,7 @@ class _SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
-        async def send_with_headers(message):
-            if message["type"] == "http.response.start":
-                headers = list(message.get("headers") or [])
-                present = {name.lower() for name, _ in headers}
-                for name, value in self._HEADERS:
-                    # Never clobber an endpoint's own explicit header (the
-                    # HTML routes already set no-store themselves).
-                    if name not in present:
-                        headers.append((name, value))
-                message = dict(message)
-                message["headers"] = headers
-            await send(message)
-
-        await self.app(scope, receive, send_with_headers)
+        await self.app(scope, receive, _send_with_security_headers(send))
 
 
 def _key_public(key: dict[str, Any]) -> dict[str, Any]:
@@ -848,6 +864,9 @@ class _ClientCheckMiddleware:
                     {"error": "forbidden: source address not in dashboard allowlist"},
                     status_code=403,
                 )
-                await resp(scope, receive, send)
+                # F4: this 403 is the one response class that does not flow
+                # through _SecurityHeadersMiddleware - apply the same
+                # headers here so rejected clients get them too.
+                await resp(scope, receive, _send_with_security_headers(send))
                 return
         await self.app(scope, receive, send)

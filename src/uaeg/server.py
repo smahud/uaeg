@@ -275,24 +275,49 @@ def _build_ssl_context(
 
 
 def _check_dashboard_public_guard(config: Config) -> None:
-    """Fail-closed guard: a public dashboard bind REQUIRES a password.
+    """Fail-closed guard: a NON-LOOPBACK dashboard bind REQUIRES a password.
 
     ``Config.validate()`` already enforces allow_public=true and
     dashboard.tls=true for wildcard binds; this checks the remaining piece
     (an actual dashboard password) at serve time, so the service never
-    exposes an unauthenticated dashboard to the internet - not even for
-    a moment.
+    exposes an unauthenticated dashboard to the network - not even for a
+    moment.
+
+    F1 (final audit 2026-12-13): a specific LAN address is exactly as
+    network-reachable as 0.0.0.0, but the previous guard only checked
+    wildcard binds - a passwordless dashboard bound to e.g. 192.168.1.10
+    handed every LAN host the full operator API (create root-execution
+    keys, revoke keys, read session previews) with no login. The guard
+    now covers every non-loopback bind. Loopback stays exempt (local
+    only). The legacy passwordless LAN mode remains available only as an
+    explicit, documented opt-out (dashboard.allow_lan_no_password=true).
     """
     from . import dashauth
     from .config import WILDCARD_BINDS
+    from .tlsutil import is_loopback_bind
 
-    if config.dashboard.bind not in WILDCARD_BINDS:
+    if config.dashboard.bind in WILDCARD_BINDS:
+        if not dashauth.password_is_configured():
+            raise ConfigError(
+                "the dashboard is configured to bind all interfaces (public), but "
+                "no dashboard password is set. Refusing to start. Create one "
+                "interactively with: sudo uaeg pass - then restart the service."
+            )
+        return
+    if is_loopback_bind(config.dashboard.bind):
+        return
+    if config.dashboard.allow_lan_no_password:
         return
     if not dashauth.password_is_configured():
         raise ConfigError(
-            "the dashboard is configured to bind all interfaces (public), but "
-            "no dashboard password is set. Refusing to start. Create one "
-            "interactively with: sudo uaeg pass - then restart the service."
+            f"the dashboard is bound to {config.dashboard.bind} (reachable from "
+            "the network) but no dashboard password is set. Refusing to start: "
+            "an unauthenticated dashboard exposes the operator API (agent-key "
+            "creation = root execution) to every host that can reach this "
+            "address. Create one with: sudo uaeg pass. If you deliberately "
+            "want the legacy passwordless LAN mode, set "
+            "dashboard.allow_lan_no_password=true in the configuration and "
+            "re-read docs/SECURITY.md first."
         )
 
 
@@ -404,6 +429,15 @@ async def _amain(config: Config) -> int:
         )
     runtime = Runtime(config, store)
 
+    # N10 (final audit 2026-12-13): resolve the systemd-run scope
+    # capability eagerly, in a worker thread. The lazy probe used to run
+    # synchronously on the event loop inside the first background spawn();
+    # a stalled systemd bus could then block EVERY request for up to 10 s.
+    try:
+        await asyncio.to_thread(runtime.jobs.ensure_scope_probe)
+    except Exception:  # noqa: BLE001 - the probe logs its own failures
+        pass
+
     # Retention (B-11/C4/R-06): ONE bounded pass at startup, then the
     # periodic loop below keeps a long-lived service storage-bounded
     # without requiring a restart. Never deletes active job output.
@@ -512,12 +546,22 @@ async def _amain(config: Config) -> int:
             config.dashboard.session_absolute_timeout_s,
         )
     elif config.dashboard.bind not in _WILDCARD_BINDS:
-        log.warning(
-            "dashboard has NO password (legacy unauthenticated mode). It is "
-            "reachable only on the private bind %s. Run 'sudo uaeg pass' to "
-            "enable the login.",
-            config.dashboard.bind,
-        )
+        if config.dashboard.allow_lan_no_password:
+            log.warning(
+                "dashboard runs in the LEGACY passwordless mode on the "
+                "non-loopback bind %s (dashboard.allow_lan_no_password=true): "
+                "every host that can reach this address has full operator "
+                "access. This is explicitly accepted; run 'sudo uaeg pass' to "
+                "enable the login.",
+                config.dashboard.bind,
+            )
+        else:
+            log.warning(
+                "dashboard has NO password (legacy unauthenticated mode). It is "
+                "reachable only on the private bind %s. Run 'sudo uaeg pass' to "
+                "enable the login.",
+                config.dashboard.bind,
+            )
 
     async def _supervised_serve(server: _NoSignalServer, name: str) -> None:
         # uvicorn calls sys.exit(1) when it cannot bind; convert that (and any

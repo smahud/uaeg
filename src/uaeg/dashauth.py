@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -419,12 +420,18 @@ class SessionStore:
 # LoginThrottle: per-IP sliding window + temporary lockout
 # ----------------------------------------------------------------------
 class LoginThrottle:
-    """Per-source-IP brute-force protection.
+    """Per-source brute-force protection.
 
     After MAX_FAILED_ATTEMPTS failures within FAILURE_WINDOW_S the source
     IP is locked out for LOCKOUT_S. Successful logins clear that IP's
     failure history. Deliberately per-IP (never global) so a third party
     cannot lock the legitimate operator out of their own dashboard.
+
+    F2 (final audit 2026-12-13): IPv6 sources are aggregated to their /64
+    for the throttle key. A public IPv6 bind gives an attacker a whole
+    /64 of source addresses; keyed by the exact string, every rotated
+    address got a FRESH failure budget and the lockout never engaged.
+    IPv4 and unparseable peer strings keep the exact address.
     """
 
     def __init__(
@@ -440,36 +447,53 @@ class LoginThrottle:
         self._locked_until: dict[str, float] = {}
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _throttle_key(ip: str) -> str:
+        """Aggregation key for one throttling subject (F2)."""
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip
+        if isinstance(addr, ipaddress.IPv6Address):
+            try:
+                return str(ipaddress.ip_network((ip, 64), strict=False))
+            except ValueError:  # pragma: no cover - prefix 64 always valid
+                return ip
+        return ip
+
     def locked_for(self, ip: str) -> int:
         """Seconds of lockout remaining for ``ip`` (0 = not locked)."""
+        key = self._throttle_key(ip)
         now = time.time()
         with self._lock:
-            until = self._locked_until.get(ip)
+            until = self._locked_until.get(key)
             if until is None:
                 return 0
             if until <= now:
-                self._locked_until.pop(ip, None)
+                self._locked_until.pop(key, None)
                 return 0
             return int(until - now) + 1
 
     def record_failure(self, ip: str) -> bool:
         """Record a failed attempt; True when this failure TRIGGERED a lockout."""
+        key = self._throttle_key(ip)
         now = time.time()
         with self._lock:
-            events = [t for t in self._failures.get(ip, []) if t > now - self.window_s]
+            events = [t for t in self._failures.get(key, []) if t > now - self.window_s]
             events.append(now)
-            self._failures[ip] = events
-            if len(self._failures[ip]) >= self.max_failures:
-                self._locked_until[ip] = now + self.lockout_s
-                self._failures[ip] = []
+            self._failures[key] = events
+            if len(self._failures[key]) >= self.max_failures:
+                self._locked_until[key] = now + self.lockout_s
+                self._failures[key] = []
                 self._prune(now)
                 return True
             self._prune(now)
             return False
 
     def record_success(self, ip: str) -> None:
+        key = self._throttle_key(ip)
         with self._lock:
-            self._failures.pop(ip, None)
+            self._failures.pop(key, None)
 
     def _prune(self, now: float) -> None:
         # Keep the bookkeeping dicts small even under address-spray attacks.

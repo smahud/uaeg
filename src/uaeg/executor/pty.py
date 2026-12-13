@@ -105,11 +105,23 @@ class TerminalSession:
         self.session_id = session_id
         self.master_fd = master_fd
         self.pid = pid
+        # N7 (final audit 2026-12-13): kernel start time captured at open;
+        # every signal to this session's process group re-proves the pid
+        # identity first (a reaped pid may have been recycled).
+        self.pid_start: int | None = None
         self.command = command
         self.cwd = cwd
         self.key_id = key_id
         self.created_at = time.time()
         self.last_activity = time.time()
+        # N2 (final audit 2026-12-13): idle metric in the MONOTONIC clock
+        # domain, refreshed ONLY by agent interaction (input write / output
+        # read). Child output (feed) must NOT keep an abandoned session
+        # alive: `top`/`tail -f` style children used to refresh the sweep
+        # clock forever, pinning live-session slots. (The previous code also
+        # mixed time.time() stamps with a time.monotonic() sweep - the sweep
+        # could never fire on real sessions at all.)
+        self.last_client_activity = time.monotonic()
         self.closed = False
         self.closed_at: float | None = None
         self.exit_code: int | None = None
@@ -161,6 +173,9 @@ class TerminalSession:
 
     def read_since(self, since_seq: int, limit: int = 262_144) -> tuple[str, int, bool]:
         """Return (data, next_seq, truncated)."""
+        # N2: the agent polling output counts as client activity for the
+        # idle sweep.
+        self.last_client_activity = time.monotonic()
         start = max(since_seq, self.base_seq)
         if start > self._total_bytes:
             start = self._total_bytes
@@ -229,6 +244,8 @@ class TerminalSession:
                     self._pending += data[accepted:]
                     accepted = len(data)
         self.last_activity = time.time()
+        # N2: agent input counts as client activity for the idle sweep.
+        self.last_client_activity = time.monotonic()
         return accepted
 
     @staticmethod
@@ -374,9 +391,24 @@ class SessionManager:
         # fork+immediate-exec is the standard PTY pattern (same as pexpect /
         # subprocess with preexec_fn). The child only calls raw syscalls before
         # exec, so the multithreaded-fork deprecation warning is safe to ignore.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            pid = os.fork()
+        # N3 (final audit 2026-12-13): fork failure itself (EAGAIN under
+        # pids.max / RLIMIT_NPROC, ENOMEM on a loaded VPS) previously leaked
+        # BOTH descriptors and escaped as a raw OSError (surfacing as an
+        # internal error to the agent; retries leaked 2 more fds each).
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+        except OSError as exc:
+            for leaky in (master_fd, slave_fd):
+                if leaky is not None:
+                    try:
+                        os.close(leaky)
+                    except OSError:
+                        pass
+            raise SessionError(
+                f"could not create the session process (fork failed: {exc})"
+            ) from exc
         if pid == 0:
             # ---- child: become the session-leader shell on this PTY ----
             try:
@@ -397,6 +429,9 @@ class SessionManager:
 
         # ---- parent ----
         os.close(slave_fd)
+        # P1-1/N7: capture the process start time next to the session so
+        # in-server termination can PROVE pid identity before signalling.
+        pid_start = _proc_start_time(pid)
         session = TerminalSession(
             session_id=session_id,
             master_fd=master_fd,
@@ -406,6 +441,7 @@ class SessionManager:
             buffer_bytes=self.buffer_bytes,
             key_id=key_id,
         )
+        session.pid_start = pid_start
         self.sessions[session_id] = session
 
         # P1-1 (enterprise re-audit 2026-12-13): stamp (boot_id, pid start
@@ -414,12 +450,46 @@ class SessionManager:
         # session before signalling it (pid recycling within the same boot
         # made liveness alone untrustworthy). Best-effort: without /proc
         # the stamps are simply absent and containment stays conservative.
-        self._write_identity_stamps(session_id, pid)
+        self._write_identity_stamps(session_id, pid, pid_start)
 
-        loop.add_reader(master_fd, self._on_readable, session)
-        session._reaper = loop.create_task(
-            self._reap_loop(session), name=f"uaeg-pty-reap-{session_id[:8]}"
-        )
+        # N3 (final audit 2026-12-13): arming the reader/reaper can fail
+        # (loop closed, fd limit). Without an unwind this would leave a
+        # live session-leader child with NO reader, NO reaper and NO DB row
+        # (mirrors the C2 handling for the un-recordable session below).
+        try:
+            loop.add_reader(master_fd, self._on_readable, session)
+            session._reaper = loop.create_task(
+                self._reap_loop(session), name=f"uaeg-pty-reap-{session_id[:8]}"
+            )
+        except (RuntimeError, ValueError, NotImplementedError, OSError) as exc:
+            log.error("session %s could not be armed: %s", session_id, exc)
+            self.sessions.pop(session_id, None)
+            self._remove_identity_stamps(session_id)
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(pid, sig)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            # Bounded reap so the failure path cannot leak a zombie (there
+            # is no reaper task to collect it).
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    done_pid, _ = os.waitpid(pid, os.WNOHANG)
+                except (ChildProcessError, OSError):
+                    break
+                if done_pid == pid:
+                    break
+                time.sleep(0.05)
+            with session._close_lock:
+                session.closed = True
+                session.closed_at = time.monotonic()
+                session.master_fd = -1
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            raise SessionError(f"could not arm the session reader: {exc}") from exc
 
         # C2 (audit 2026-12-13): if the DB row cannot be persisted (locked
         # database, full disk), do NOT leave an orphaned shell behind. The
@@ -492,16 +562,19 @@ class SessionManager:
 
         return paths.sessions_dir() / session_id
 
-    def _write_identity_stamps(self, session_id: str, pid: int) -> None:
+    def _write_identity_stamps(
+        self, session_id: str, pid: int, pid_start: int | None = None
+    ) -> None:
         """Best-effort (boot_id, pid_start) stamps for CLI containment."""
         try:
             d = self._stamp_dir(session_id)
             d.mkdir(parents=True, exist_ok=True)
             with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
                 (d / "boot_id").write_text(fh.read().strip() + "\n", encoding="ascii")
-            start = _proc_start_time(pid)
-            if start is not None:
-                (d / "pid_start").write_text(f"{start}\n", encoding="ascii")
+            if pid_start is None:
+                pid_start = _proc_start_time(pid)
+            if pid_start is not None:
+                (d / "pid_start").write_text(f"{pid_start}\n", encoding="ascii")
         except (OSError, ValueError):
             pass
 
@@ -545,12 +618,16 @@ class SessionManager:
         return _proc_start_time(pid) == expected
 
     def close_idle_sessions(self, max_idle_s: float) -> int:
-        """P2-3: close live sessions idle beyond ``max_idle_s`` seconds.
+        """P2-3/N2: close live sessions with no CLIENT interaction for
+        ``max_idle_s`` seconds.
 
         Abandoned interactive shells previously consumed a live-session
         slot forever (16 of them exhaust max_sessions for every key until a
-        service restart). The hourly retention pass calls this; sessions
-        the agent is actively using (recent reads/writes) are never touched.
+        service restart). The hourly retention pass calls this. The metric
+        is ``last_client_activity`` (monotonic domain, refreshed by agent
+        input/output ONLY): a session whose CHILD keeps producing output
+        (top, tail -f, watch, daemonized children) is NOT "in use" and is
+        still swept.
 
         Thread-safe by design: the retention pass may run on a worker
         thread (asyncio.to_thread), so the actual close() is scheduled back
@@ -565,7 +642,7 @@ class SessionManager:
         for session in list(self.sessions.values()):
             if session.closed:
                 continue
-            if now - (session.last_activity or 0) < max_idle_s:
+            if now - (session.last_client_activity or 0) < max_idle_s:
                 continue
 
             def _schedule_close(sid: str = session.session_id) -> None:
@@ -582,7 +659,9 @@ class SessionManager:
                 closed += 1
                 log.warning(
                     "session %s idle for %.0f s (limit %d s) - closing",
-                    session.session_id[:12], now - session.last_activity, max_idle_s,
+                    session.session_id[:12],
+                    now - session.last_client_activity,
+                    max_idle_s,
                 )
             except RuntimeError:
                 continue
@@ -806,10 +885,7 @@ class SessionManager:
                     # neither linger nor become an unreaped zombie.
                     closed_for = time.monotonic() - (session.closed_at or time.monotonic())
                     if closed_for > 5.0:
-                        try:
-                            os.killpg(session.pid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError, OSError):
-                            pass
+                        self._signal_if_proven(session, signal.SIGKILL)
         except asyncio.CancelledError:
             pass
 
@@ -914,14 +990,37 @@ class SessionManager:
             "session %s closed (exit %s)", session.session_id[:12], session.exit_code
         )
 
+    def _signal_if_proven(self, session: TerminalSession, sig: int) -> bool:
+        """N7 (final audit 2026-12-13): signal the session's process group
+        only while the pid's kernel start time still matches the value
+        captured at open.
+
+        The reaper can collect the exited child a moment before a
+        concurrent close()/close_by_key() reaches _terminate; in that
+        window session.closed is still False but the pid is already reaped
+        and may be recycled - signalling it would hit an UNRELATED process
+        group. When the identity cannot be proven (missing stamps, mismatch,
+        reaped pid) the signal is skipped entirely: closing the master fd
+        still delivers SIGHUP to any surviving session members, so guarded
+        termination is complete termination. Mirrors the jobs-layer rule
+        (C3/R-05) that an unprovable pid is never signalled.
+        """
+        if session.pid_start is None:
+            return False
+        if _proc_start_time(session.pid) != session.pid_start:
+            return False
+        try:
+            os.killpg(session.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        return True
+
     def _terminate(self, session: TerminalSession) -> None:
         """Synchronous, potentially blocking termination (run in a thread)."""
         if session.closed:
             return
-        try:
-            os.killpg(session.pid, signal.SIGHUP)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        # N7: identity proof before every signal (SIGHUP, then SIGKILL).
+        self._signal_if_proven(session, signal.SIGHUP)
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline and not session.closed:
             try:
@@ -932,10 +1031,7 @@ class SessionManager:
             except ChildProcessError:
                 break
             time.sleep(0.05)
-        try:
-            os.killpg(session.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        self._signal_if_proven(session, signal.SIGKILL)
         # C2 (audit 2026-12-13): the final reap is BOUNDED. A plain
         # blocking waitpid(pid, 0) could pin this worker thread forever on
         # a child stuck in uninterruptible sleep (D-state); the SIGKILL was
