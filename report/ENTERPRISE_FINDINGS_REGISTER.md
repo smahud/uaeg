@@ -48,12 +48,17 @@ Status: **FIXED** (with regression tests) · **MITIGATED** (documented control) 
 - Discovered: **32** (E-01 … E-32)
 - Fixed: **26** (all P1 code findings E-01/E-12/E-13/E-14/E-15 among them)
 - Mitigated/documented: **3** (E-21, E-31 partial, audit-trail integrity limitation)
-- Open/deferred (documented, none P0/P1): **3** (E-11, E-27, E-28, E-30)
+- Open/deferred (documented, none P0/P1): **4** (E-11, E-27, E-28, E-30) —
+  *correction 2026-12-13 (V3 final audit): this row previously said "3"
+  while listing four IDs; the itemized statuses above are authoritative
+  and the V3 register (V3_FINAL_FINDINGS_REGISTER.md §C) revalidated all
+  four. The same V3 reconciliation also corrected the suite-check count
+  (291, not 292) and the +49/+47 regression-test count cited elsewhere.*
 - Every fix carries regression tests; every deferred item has an owner-note and rationale above.
 
 ## Verification evidence
 
-- Upgrade contract suite: 292/292 PASS (final run on the remediated tree) — `report/evidence/enterprise-20261213/suite_summaries.txt`
+- Upgrade contract suite: 291 PASS / 0 FAIL (final run on the remediated tree — the "292" previously cited here and in sibling reports was a transcription error; corrected 2026-12-13 by the V3 final audit) — `report/evidence/enterprise-20261213/suite_summaries.txt`
 - OpenRC updater suite: 13/13 PASS (new)
 - OS support suite: 56/56 PASS
 - Unit + security suites: 444 baseline + 49 new regression tests PASS locally; authoritative run = CI on the pushed SHA

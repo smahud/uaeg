@@ -1,0 +1,41 @@
+{
+  "environment": {
+    "python": "3.12.16",
+    "mcp_port": 51967,
+    "timestamp": "2026-12-13T12:31:49Z"
+  },
+  "boot_to_healthy_s": 2.67,
+  "mcp_sessions_established": 10,
+  "concurrent_requests": {
+    "requests": 150,
+    "concurrency": 10,
+    "wall_s": 0.45,
+    "rps": 333.7,
+    "errors": 0,
+    "latency_ms": {
+      "p50": 28.6,
+      "p95": 44.9,
+      "p99": 51.7,
+      "max": 54.4
+    }
+  },
+  "background_jobs": {
+    "jobs_spawned": 16,
+    "concurrency_cap_refusals": 1,
+    "cap_enforced_beyond_limit": true,
+    "spawn_wall_s": 0.27,
+    "all_completed": true,
+    "total_wall_s": 2.0,
+    "throughput_jobs_per_s": 8.02
+  },
+  "pty_sessions": {
+    "sessions_requested": 8,
+    "opened": 8,
+    "wrote_and_read": 8,
+    "closed": 8,
+    "wall_s": 0.53
+  },
+  "restart_recovery_s": 2.43,
+  "restart_to_healthy_s": 2.43,
+  "max_child_rss_mib": 88.4
+}

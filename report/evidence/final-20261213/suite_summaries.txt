@@ -1,0 +1,16 @@
+UAEG final release program - local validation summary (final audit 2026-12-13, V3)
+generated: 2026-12-13T12:31:58Z
+commit: 90d6d735dfda85af671c04f6dae46b96db7ca6b2
+
+upgrade-contract suite (bash tests/test_upgrade_contract.sh, committed tree): 291 PASS / 0 FAIL
+  (log: /tmp/contract_committed.log of this run; re-runnable at any time)
+os-support suite: 56/56 PASS
+OpenRC updater suite: 13/13 PASS
+unit + dashboard-auth + installer-CLI contract: 475 tests PASS (exit 0)
+e2e suites (smoke, dashboard auth, hardening, installer repair, upgrade hostname): 45 tests PASS (exit 0)
+ruff (F,E9 minus F841/F811): clean
+pre-commit run --all-files: ALL hooks Passed
+ShellCheck 0.11.0 severity=error on install.sh/updater.sh/upgrade.sh/uninstall.sh: clean
+pip-audit on pinned runtime deps: No known vulnerabilities found
+SBOM (release/make_sbom.py): 35 components / 33 libraries / graph 34 entries / all pins present
+disaster-recovery local cycle (scripts/run_dr_cycle.sh): CYCLE PASS
