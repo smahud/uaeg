@@ -584,8 +584,33 @@ PY
 }
 
 state_field() {  # $1 = state json file, $2 = python expression over 's'
-  python3 -c "import json,sys; s=json.load(open(sys.argv[1])); print(sys.argv[2] and eval(sys.argv[2]))" \
-    "$1" "$2" 2>/dev/null || echo ""
+  python3 - "$1" "$2" <<'PY' 2>/dev/null || echo ""
+import json, re, sys
+s = json.load(open(sys.argv[1]))
+expr = sys.argv[2]
+# N-11 (final audit 2026-12-13): this used to eval() the expression -
+# safe with today's literal call sites, but any future caller passing
+# config- or network-derived text would hand it root code execution.
+# Only two fixed shapes are accepted; anything else resolves to the
+# empty string (fail closed).
+if re.fullmatch(r"s(\['[A-Za-z0-9_]+'\])+", expr):
+    cur = s
+    for k in expr[1:].split("']['"):
+        k = k.strip("[]'")
+        if not isinstance(cur, dict) or k not in cur:
+            print("")
+            break
+        cur = cur[k]
+    else:
+        print(cur)
+elif re.fullmatch(
+    r"len\(\[k for k in s\['keys'\] if k\['status'\]=='[a-z]+'\]\)", expr
+):
+    status = re.search(r"'([a-z]+)'\]\)$", expr).group(1)
+    print(len([k for k in s.get("keys", []) if k.get("status") == status]))
+else:
+    print("")
+PY
 }
 
 # ----------------------------------------------------------------------
@@ -713,6 +738,19 @@ restore_backup() {  # $1 = backup dir; restores data + config (+ app if present)
 
   say "restoring the pre-upgrade state from: $b"
   svc_stop
+  # N-3 (final audit 2026-12-13): svc_stop deliberately swallows failures,
+  # but the restore must not swap the data directory under a daemon that
+  # is somehow still running (rare stop failure/hang): its post-swap
+  # writes would land in the replaced tree and vanish on the next
+  # restart. install.sh dies hard on an unstoppable service before
+  # replacing files - the restore path now agrees (fail closed).
+  if [[ $NO_SERVICE -eq 0 ]] && svc_active; then
+    die "rollback ABORTED before touching any file: the service could not
+be stopped ($SERVICE_NAME still active). A running daemon would keep
+writing to the data being restored. Stop it manually:
+  $(svc_hint stop)
+then re-run the rollback. Nothing was modified yet."
+  fi
   local data_ok=0 config_ok=0
 
   if [[ -d "$b/app" ]]; then
@@ -764,11 +802,15 @@ the service until the data dir is complete)"
       warn "restored - fix $CONFIG_DIR manually (backup: $b/config)"
     fi
   else
-    die "rollback incomplete: the DATA directory could not be restored.
-The service was left STOPPED so no fresh empty database is created.
-Recover manually from: $b/data (or the .restore-aside copy), then run:
-  svc_restart (for your init system)
-Recovery docs: docs/TROUBLESHOOTING.md"
+    # N-18 (final audit 2026-12-13): return a failure instead of die() - a
+    # die() here ran from the EXIT trap and bypassed the documented
+    # rc=2 remap for rolled-back upgrades (exit 1 instead).
+    warn "rollback incomplete: the DATA directory could not be restored."
+    warn "The service was left STOPPED so no fresh empty database is created."
+    warn "Recover manually from: $b/data (or the .restore-aside copy), then run:"
+    warn "  $(svc_hint start)"
+    warn "Recovery docs: docs/TROUBLESHOOTING.md"
+    return 1
   fi
 }
 
@@ -1256,9 +1298,18 @@ verify_upgrade() {  # $1 = before-state.json ; returns 0 when everything passes
       UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
         "$INSTALL_DIR/.venv/bin/uaeg" serve >"$smoke_log" 2>&1 &
       smoke_pid=$!
-      local healthy=0
+      local healthy=0 smoke_ver=""
       for _ in $(seq 1 25); do
-        if curl -sk --max-time 2 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null | grep -q '"ok"'; then
+        smoke_ver="$(curl -sk --max-time 2 "https://127.0.0.1:${mcp_port}/healthz" 2>/dev/null \
+                    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true)"
+        # N-1 (final audit 2026-12-13): a bare '"ok"' answer proves only that
+        # SOMETHING listens. When an operator-started OLD instance still
+        # holds the port, the smoke serve cannot bind and the OLD process
+        # answers the probe - the upgrade would be declared verified
+        # without the new code ever booting (the exact P1-3 class; the
+        # systemd path was fixed, this --no-service path was not). The
+        # answer must carry the TARGET version.
+        if [[ -n "$smoke_ver" && "$smoke_ver" == "$TARGET_VERSION" ]]; then
           healthy=1; break
         fi
         sleep 1
@@ -1271,7 +1322,7 @@ verify_upgrade() {  # $1 = before-state.json ; returns 0 when everything passes
       kill -9 "$smoke_pid" 2>/dev/null || true
       wait "$smoke_pid" 2>/dev/null || true
       if [[ $healthy -eq 1 ]]; then
-        say "verification: smoke test /healthz OK (port $mcp_port)"
+        say "verification: smoke test /healthz OK (port $mcp_port, version $smoke_ver)"
       else
         warn "verification: smoke test FAILED (see $smoke_log)"
         return 1
@@ -1371,7 +1422,7 @@ perform_rollback() {
   [[ $ROLLED_BACK -eq 1 ]] && return 0
   ROLLED_BACK=1
   warn "UPGRADE FAILED - automatically restoring the entire pre-upgrade state"
-  restore_backup "$BACKUP_DIR"
+  restore_backup "$BACKUP_DIR" || warn "(restore_backup reported failures - see above; the service was left stopped)"
 
   # prove the restored state actually works
   local check_json="$BACKUP_DIR/rollback-state.json"
@@ -1403,9 +1454,14 @@ perform_rollback() {
       UAEG_CONFIG="$CONFIG_FILE" UAEG_DATA_DIR="$DATA_DIR" \
         "$INSTALL_DIR/.venv/bin/uaeg" serve >"$BACKUP_DIR/rollback-smoke.log" 2>&1 &
       local rsmoke_pid=$!
-      local rhealthy=0
+      local rhealthy=0 rsmoke_ver=""
       for _ in $(seq 1 20); do
-        if curl -sk --max-time 2 "https://127.0.0.1:${mcp_port_rb}/healthz" 2>/dev/null | grep -q '"ok"'; then
+        rsmoke_ver="$(curl -sk --max-time 2 "https://127.0.0.1:${mcp_port_rb}/healthz" 2>/dev/null \
+                    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true)"
+        # N-1 (final audit 2026-12-13): same version rule as the upgrade
+        # smoke - the restored app must answer with the PRE-UPGRADE
+        # version, not merely anything that says ok.
+        if [[ -n "$rsmoke_ver" && "$rsmoke_ver" == "$CUR_VERSION" ]]; then
           rhealthy=1; break
         fi
         sleep 1
@@ -1415,7 +1471,7 @@ perform_rollback() {
       kill -9 "$rsmoke_pid" 2>/dev/null || true
       wait "$rsmoke_pid" 2>/dev/null || true
       if [[ $rhealthy -eq 1 ]]; then
-        say "rollback verified: the old application answers /healthz"
+        say "rollback verified: the old application answers /healthz (version $rsmoke_ver)"
       else
         warn "rollback: the restored application does not answer /healthz (see $BACKUP_DIR/rollback-smoke.log)"
         restored_ok=0

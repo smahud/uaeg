@@ -96,6 +96,12 @@ fi
 # P3 (audit 2026-12-13, F-11): the upgrade cache lives under the DATA dir
 # (the updater follows UAEG_DATA_DIR), not a hardcoded /var/lib path.
 UPGRADE_CACHE_DIR="${DATA_DIR%/}/upgrade"
+# N-8 (final audit 2026-12-13): the updater ALSO keeps its hardcoded default
+# cache (/var/lib/uaeg/upgrade) on custom-data-dir installs - a --purge that
+# only removed ${DATA_DIR}/upgrade left root-owned updater/manifest copies
+# behind on "fully purged" hosts. Remove both (the second only when it
+# actually differs).
+UPGRADE_CACHE_DIR_DEFAULT="/var/lib/uaeg/upgrade"
 
 # P3 (F-11): a concurrent install/upgrade fighting an uninstall corrupts
 # the installation - take the same lock the updaters use when available.
@@ -105,8 +111,16 @@ UPGRADE_CACHE_DIR="${DATA_DIR%/}/upgrade"
 # on different files never conflicts), so a concurrent install.sh --repair
 # or updater run could interleave with this rm -rf.
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"/var/lock/uaeg-upgrade.lock"
-  if ! flock -n 9; then
+  # N-9 (final audit 2026-12-13): mirror the install.sh/updater.sh lock
+  # resolution exactly (UAEG_UPGRADE_LOCK override + /var/lock fallback
+  # to /tmp) - the hardcoded path silently lost mutual exclusion under an
+  # env override or an uncreatable /var/lock.
+  UPGRADE_LOCK_FILE="${UAEG_UPGRADE_LOCK:-/var/lock/uaeg-upgrade.lock}"
+  _lockdir="$(dirname "$UPGRADE_LOCK_FILE")"
+  if ! mkdir -p "$_lockdir" 2>/dev/null; then UPGRADE_LOCK_FILE="/tmp/uaeg-upgrade.lock"; fi
+  if ! { exec 9>"$UPGRADE_LOCK_FILE"; } 2>/dev/null; then
+    warn "could not open the upgrade lock ($UPGRADE_LOCK_FILE) - continuing WITHOUT the lock"
+  elif ! flock -n 9; then
     echo "ERROR: another UAEG installer/updater is running - try again after it finishes" >&2
     exit 1
   fi
@@ -157,6 +171,9 @@ if [[ $PURGE -eq 1 ]]; then
   echo "  $DATA_DIR         (keys database, job output, audit logs)"
   echo "  $BACKUPS_DIR      (upgrade backups - FULL COPIES of the keys DB)"
   echo "  $UPGRADE_CACHE_DIR  (cached verified updater)"
+  if [[ "$UPGRADE_CACHE_DIR_DEFAULT" != "$UPGRADE_CACHE_DIR" ]]; then
+    echo "  $UPGRADE_CACHE_DIR_DEFAULT  (hardcoded default cache - N-8)"
+  fi
   if [[ $ASSUME_YES -ne 1 ]]; then
     if [[ -t 0 ]]; then
       read -r -p "type YES to purge everything: " answer </dev/tty
@@ -176,6 +193,11 @@ if [[ $PURGE -eq 1 ]]; then
   # cached updater is executable root-owned code. --purge removes them too.
   safe_rm "$BACKUPS_DIR"
   safe_rm "$UPGRADE_CACHE_DIR"
+  # N-8 (final audit 2026-12-13): also the hardcoded default cache when the
+  # installation used a custom data dir (see the comment at the top).
+  if [[ "$UPGRADE_CACHE_DIR_DEFAULT" != "$UPGRADE_CACHE_DIR" ]]; then
+    safe_rm "$UPGRADE_CACHE_DIR_DEFAULT"
+  fi
   say "purged: $CONFIG_DIR $DATA_DIR $BACKUPS_DIR"
 else
   say "kept for your records (use --purge to remove):"

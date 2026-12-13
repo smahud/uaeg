@@ -233,7 +233,10 @@ fi
 # ----------------------------------------------------------------------
 # Temp workspace (0700); cleaned on any exit path
 # ----------------------------------------------------------------------
-WORK="$(mktemp -d /tmp/uaeg-bootstrap.XXXXXX)"
+# N-7 (final audit 2026-12-13): an unguarded mktemp failure (no /tmp space)
+# previously left WORK="" - the script kept running and downloaded the
+# manifest + updater directly onto the root filesystem before executing.
+WORK="$(mktemp -d /tmp/uaeg-bootstrap.XXXXXX)" || die "could not create the temporary workspace in /tmp (no space?) - aborting before any download"
 chmod 700 "$WORK"
 cleanup() { rm -rf "$WORK"; }
 # S22 (audit 2026-12-12): a signal handler that does not exit would resume

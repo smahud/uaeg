@@ -96,6 +96,7 @@ NO_SERVICE=0
 ASSUME_YES=0
 OPEN_FIREWALL=0
 UPGRADING=0
+SUCCEEDED=0
 SERVICE_WAS_ACTIVE=0
 APP_BACKUP=""
 CONFIG_BACKUP=""
@@ -416,6 +417,14 @@ done
 if [[ $PRINT_VERSION_ONLY -eq 1 ]]; then
   echo "UAEG unified installer v${UAEG_RELEASE_VERSION} (updater interface v${INSTALLER_INTERFACE})"
   exit 0
+fi
+
+# N-12 (final audit 2026-12-13): a --version pin is silently ignored when
+# running from a full source checkout (the pin only governs the
+# standalone/bootstrap fetch paths) - say so instead of surprising the
+# operator with a different deployed version than requested.
+if [[ -n "${FETCH_VERSION:-}" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
+  warn "--version $FETCH_VERSION is ignored for this run: a full source checkout is present and will be deployed as-is (the pin applies to the standalone/bootstrap paths)"
 fi
 
 if [[ -n "$MODE_CMD" && $CONFIG_FLAGS_GIVEN -eq 1 && "$MODE_CMD" != "dry-run" && "$MODE_CMD" != "repair" ]]; then
@@ -932,7 +941,7 @@ if not (isinstance(iface, int) and iface >= 1):
     fail("manifest updater.interface missing/invalid")
 print(path, sha, size, iface, ver)
 PY
-  )
+  ) || true   # N-4 (final audit 2026-12-13): a malformed manifest previously killed the script via set -e BEFORE the crafted message below could print (read hits EOF, rc=1)
   if [[ -z "${UPDATER_REL:-}" || -z "${UPDATER_SHA:-}" || -z "${MANIFEST_VER:-}" || -z "${UPDATER_IFACE:-}" ]]; then
     die "the release manifest is malformed (no usable updater coordinates) - refusing to continue (nothing was changed)"
   fi
@@ -1134,6 +1143,31 @@ else
   :
 fi
 
+# N-2 (final audit 2026-12-13): a --repair (or config-flag-driven) IN-PLACE
+# run on a CUSTOM-LAYOUT installation previously deployed a SECOND copy at
+# the DEFAULT paths: the dispatch detected the real install dir but only
+# used it to choose the bootstrap path, while the in-place flow kept
+# $INSTALL_DIR=/opt/uaeg - the service unit was rewritten to the default
+# tree and served an EMPTY database while the real installation and data
+# stayed untouched on disk. Refuse with the exact re-run guidance instead.
+# (The verified-upgrade path is unaffected: the updater always forwards the
+# detected --install-dir/--data-dir/--config-dir coordinates.)
+if [[ $FORCE_INPLACE -eq 1 && $IS_INSTALLED -eq 1 && "$DISPATCH_INSTALL_DIR" != "$INSTALL_DIR" ]]; then
+  die "refusing this in-place run: an installation already exists at
+  $DISPATCH_INSTALL_DIR
+(detected from the service unit / system uaeg symlink), but this run
+would deploy to the DEFAULT layout at $INSTALL_DIR - installing a SECOND
+copy and re-pointing the service to it (an empty database), while your
+real installation and data are left unused.
+Re-run with the detected layout, e.g.:
+  sudo bash install.sh --repair --install-dir '$DISPATCH_INSTALL_DIR' \
+       --data-dir <its data dir> --config-dir <its config dir>
+or simply use the verified safe-upgrade channel (it detects and forwards
+the custom layout automatically):
+  sudo bash install.sh
+NOTHING was changed."
+fi
+
 say "UAEG installer starting"
 
 # ----------------------------------------------------------------------
@@ -1185,6 +1219,13 @@ Recovery:
   fi
   say "standalone installer: fetching UAEG v${VERSION} source from GitHub"
   command -v curl >/dev/null 2>&1 || die "curl is required for standalone installation"
+  # N-13 (final audit 2026-12-13): the same tool preflight as the bootstrap
+  # path - on a host without openssl/sha256sum/python3 the run previously
+  # died deep inside manifest verification with the misleading message
+  # 'RELEASE MANIFEST SIGNATURE INVALID'.
+  command -v openssl >/dev/null 2>&1 || die "openssl is required (manifest signature verification)"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required (artifact integrity verification)"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required (manifest parsing)"
   TMP_SRC="$(mktemp -d /tmp/uaeg-bootstrap.XXXXXX)"
   # S25 (audit 2026-12-12): the EXIT trap releases the fetched tree on
   # every exit path (replaced later by the rollback trap, which also
@@ -1262,7 +1303,11 @@ The downloaded source does not match the SIGNED manifest - refusing to install."
       # Older release (pre source-pinning): auto-archive, but the extracted
       # installer scripts are still verified against the manifest pins.
       say "release predates source archiving - using the GitHub archive"
-      curl -fsSL "https://github.com/smahud/uaeg/archive/refs/tags/${rel_tag}.tar.gz" | tar -C "$TMP_SRC" -xz
+      # N-5 (final audit 2026-12-13): a fetch/extract failure previously
+      # died silently via set -e (curl|tar) with no actionable message.
+      curl -fsSL "https://github.com/smahud/uaeg/archive/refs/tags/${rel_tag}.tar.gz" \
+        | tar -C "$TMP_SRC" -xz \
+        || die "could not fetch/extract the release archive for $rel_tag (network issue or the tag vanished). Re-run, or bootstrap the current release: sudo bash install.sh"
       probe_dir=""
       probe_dir="$(echo "$TMP_SRC"/uaeg-*)"
       python3 - "$manifest_json" "$probe_dir" "$VERSION" <<'PY' || die "the extracted release does NOT match the signed manifest - refusing to install (nothing was changed)"
@@ -1648,6 +1693,22 @@ CONFIG_FILE="$CONFIG_DIR/config.json"
 rollback() {
   local status=$?
   cleanup_tmp_src
+  # N-10 (final audit 2026-12-13): the deploy step's staged source and
+  # file-list temp dirs are removed on EVERY exit path (previously only
+  # the happy path cleaned them; a mid-deploy failure leaked both).
+  [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]] && rm -rf "$STAGE_DIR"
+  [[ -n "${LIST_DIR:-}" && -d "$LIST_DIR" ]] && rm -rf "$LIST_DIR"
+  if [[ $SUCCEEDED -eq 1 ]]; then
+    # N-6 (final audit 2026-12-13): a failure AFTER the verified success
+    # point (firewall hints, final output) must not claim or perform a
+    # rollback - the installation itself is complete and consistent.
+    # The old code 'restored' only the old CONFIG under the NEW app here,
+    # leaving an inconsistent hybrid state with a misleading message.
+    if [[ $status -ne 0 ]]; then
+      warn "a post-installation step failed (see above) - the installation itself SUCCEEDED and was NOT rolled back"
+    fi
+    exit $status
+  fi
   if [[ $status -ne 0 && $UPGRADING -eq 1 ]]; then
     warn "installation failed - rolling back to the previous working state"
     if [[ -n "$CONFIG_BACKUP" && -f "$CONFIG_BACKUP" && -f "$CONFIG_FILE" ]]; then
@@ -1685,6 +1746,13 @@ rollback() {
       svc_restart \
         || warn "could not restart the previous service - start it manually:  uaeg serve (or the service manager command for ${INIT_SYSTEM})"
     fi
+  elif [[ $status -ne 0 && $UPGRADING -eq 0 ]]; then
+    # N-6 (final audit 2026-12-13): a failed FRESH install has no previous
+    # state to restore - the old message claimed a rollback that never
+    # happened, hiding the half-installed tree. State it honestly.
+    warn "fresh installation FAILED - there is no previous installation to roll back to"
+    warn "the partially installed tree remains at $INSTALL_DIR; fix the cause and re-run, or remove it:"
+    warn "  rm -rf '$INSTALL_DIR'"
   fi
   exit $status
 }
@@ -1744,7 +1812,13 @@ _prune_exclude() {  # $1 = an absolute path to exclude (relative to INSTALL_DIR)
   local rel=""
   rel="$(realpath --relative-to="$INSTALL_DIR" "$1" 2>/dev/null || true)" || return 0
   case "$rel" in
-    ../*|"../"|".."|".") return 0 ;;   # outside the install dir: nothing to do
+    # N-16 (final audit 2026-12-13): a data/config dir EQUAL to the install
+    # dir is a degenerate layout. rel="." previously produced an EMPTY
+    # exclude pattern, so the stale-file prune deleted the database, TLS
+    # material and job artifacts living under the application tree. Fail
+    # closed instead.
+    ".") die "refusing this layout: '$1' is the SAME directory as the install dir ($INSTALL_DIR) - the stale-file prune could destroy the database/TLS/job data. Use a --data-dir/--config-dir OUTSIDE the application tree." ;;
+    ../*|"../"|"..") return 0 ;;   # outside the install dir: nothing to do
   esac
   PRUNE_EXCLUDES+=(! -path "./${rel}" ! -path "./${rel}/*")
 }
@@ -2283,6 +2357,11 @@ if [[ -n "$APP_BACKUP" && -d "$APP_BACKUP" ]]; then
   rm -rf "$APP_BACKUP"
   APP_BACKUP=""
 fi
+# N-6 (final audit 2026-12-13): everything from here on (firewall hints,
+# final summary output) is post-success - a failure in these steps must
+# not trigger the rollback path (which would hybrid-restore the old
+# config under the new app).
+SUCCEEDED=1
 
 # ----------------------------------------------------------------------
 # Firewall hints (ufw on the Debian family, firewalld on the RHEL family;
