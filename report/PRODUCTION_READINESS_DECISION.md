@@ -82,7 +82,7 @@ Configured via the GitHub API by the repository owner after the work was pushed 
 - **Tag ruleset `v*`**: creation/deletion restricted to repository administrators (protects release tags).
 - **Administrator enforcement**: NOT enabled for `main` at this time to preserve the operator's documented direct-push workflow with the session PAT (expires 2027-01-06). To reach full Gate C posture, enable "Include administrators" in Settings → Branches → main → edit (one click); this is recorded as the single remaining governance step for the owner.
 
-*Evidence of the API configuration (HTTP 200/201 responses) is captured in the program's final audit; re-verify anytime with `GET /repos/smahud/uaeg/branches/main/protection`.*
+*Configuration evidence (executed 2026-12-13, UTC): branch protection PUT returned HTTP 200 (verified: 12 required contexts, 1 approving review, dismiss-stale on, force-push/deletion off); tag ruleset POST returned HTTP 201 (ruleset id 29403887, target tag, enforcement active, rules: deletion + non_fast-forward on `refs/tags/v*`). Final CI on the governance-evidence SHA `b1df975`: run 49085110631 — 12/12 required jobs success. Re-verify anytime with `GET /repos/smahud/uaeg/branches/main/protection` and `GET /repos/smahud/uaeg/rulesets`.*
 
 ## 7. Bottom line
 

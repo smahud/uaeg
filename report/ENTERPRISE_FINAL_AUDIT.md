@@ -6,7 +6,7 @@
 | Repository | https://github.com/smahud/uaeg |
 | Program | Enterprise-grade production readiness & release program (master execution prompt, target v1.1.0) |
 | Starting SHA | `4f3cb98e1ea680a9be01df016b4d9cd02d579a3b` |
-| Final state | commits `79f5cff` (core remediation) → `32a33fd` (supply chain) → docs/reports commit → evidence-update commit (see git log for the final SHA) |
+| Final state | `79f5cff` (core remediation) → `32a33fd` (supply chain) → `34faa2b` (docs + reports) → `2ecdc46` (CI fixes) → `b1df975` (CI verification record); CI 12/12 green on both `2ecdc46` (run 49084335649) and the final SHA `b1df975` (run 49085110631); branch protection + tag ruleset active |
 | Final decision | **CONDITIONALLY READY — approved profile: single-tenant dedicated VPS (staging-grade)** |
 
 This is the umbrella audit; each claim below is evidenced in its dedicated report. Nothing is marked PASS without a pointer to executed evidence.
