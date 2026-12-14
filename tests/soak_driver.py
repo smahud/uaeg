@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UAEG 14-day soak test driver (final closure round, 2026-12-14).
+"""UAEG 14-day soak test driver (closure round 2, 2026-12-14).
 
 Implements the workload, metrics and evaluation contract of
 report/V3_SOAK_TEST_PLAN.md against a REAL, ALREADY RUNNING staging
@@ -27,6 +27,15 @@ resolved anchor's SHA-256 in the soak state as evidence. Hostname
 matching is off because the anchor IS the pinned server identity; the
 chain/anchor verification itself is mandatory (CERT_REQUIRED).
 
+Preflight (follow-up audit fixes F1/F2): NOTHING is persisted and the
+soak clock is never started until (1) the TLS trust anchor resolves,
+(2) the SSL context validates it, (3) a valid ``uaeg_`` agent key is
+read from --key-file, and (4) the authenticated MCP session
+initializes successfully. A failed preflight exits non-zero WITHOUT
+creating start_epoch, appending interruption history or otherwise
+consuming soak duration, and a health-only run (session=None) is never
+possible: an authenticated MCP workload is mandatory.
+
 Modes:
     (default)  run the workload + metrics recorder until the duration
                has elapsed (resumable: a state file records the start;
@@ -40,7 +49,10 @@ Evidence (per --metrics-dir): timestamped JSONL per metric
 sessions.jsonl for the PTY idle-sweep lifecycle, restarts.jsonl for
 restart-reconciliation evidence), daily `uaeg doctor --json` snapshots,
 and a driver log. A soak is PASS only after the FULL duration has
-elapsed - never before.
+elapsed - never before - and (F3) only when the recorded evidence
+demonstrates the PLANNED workload rates, metric coverage, daily doctor
+snapshots and the restart schedule; elapsed wall-clock time alone has
+never been sufficient.
 """
 
 from __future__ import annotations
@@ -50,6 +62,7 @@ import asyncio
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import random
 import signal
@@ -82,6 +95,40 @@ EPISODE_RECOVERY_BUDGET_S = 30 + HEALTH_INTERVAL_S
 # plan §2: 5% of background jobs are long-running (10 min) and cancelled
 # ~30 s in. The cancel is SCHEDULED, never an inline sleep (see job_once).
 CANCEL_DELAY_S = 30
+
+# ----------------------------------------------------------------------
+# F3: expected workload volumes, derived from report/V3_SOAK_TEST_PLAN.md
+# §2. The evaluator's minimum per-kind ATTEMPT counts are derived from
+# these rates and the actual PERSISTED driver counters (state.counts) -
+# the counters are per WORKLOAD ATTEMPT (one mcp_once/job_once/pty_cycle
+# execution), never per protocol subcall: a PTY cycle legitimately issues
+# shell_open/input/output/close as ONE recorded attempt.
+# ----------------------------------------------------------------------
+PLAN_RATES_PER_DAY = {
+    "health": 86400 // HEALTH_INTERVAL_S,  # 8,640 (every 10 s)
+    "mcp": 6000,                            # plan §2
+    "job": 200,                             # plan §2
+    "pty": 40,                              # plan §2
+}
+
+# Documented coverage tolerance (F3): planned daily service restarts,
+# the day-7 OS reboot and short, RECORDED driver interruptions are
+# legitimate downtime; the floors below absorb their aggregate effect
+# (a daily restart is ~1 min = 0.07% of a day). Anything beyond that
+# shows up as an explicit coverage failure - it is never silently
+# accepted.
+WORKLOAD_COVERAGE_FLOOR = 0.95
+METRIC_COVERAGE_FLOOR = 0.95
+# A monitoring gap may not exceed 3x the planned sampling interval
+# unless a recorded driver interruption or restart window explains it.
+MAX_GAP_INTERVALS = 3
+# A restart window explains at most 15 minutes of monitoring gap (an
+# ordinary restart recovers in <= 30 s; a VPS reboot takes minutes) -
+# downtime beyond that is unexplained by any single restart event.
+RESTART_WINDOW_EXPLAIN_CAP_S = 900
+# A UTC calendar day needs a doctor snapshot when it covers at least
+# this much soak time (sub-minute slivers at the window edges excluded).
+DOCTOR_DAY_MIN_OVERLAP_S = 60
 
 
 def utcnow() -> str:
@@ -129,6 +176,72 @@ def tls_context(ca: Path) -> ssl.SSLContext:
     return ctx
 
 
+# ----------------------------------------------------------------------
+# F2: the authenticated workload is mandatory - the key file is
+# validated BEFORE any client is created or any state is touched, and
+# the error messages never contain the secret itself.
+# ----------------------------------------------------------------------
+def read_key_file(path: str | None) -> tuple[str | None, str]:
+    """Validate --key-file (F2). Returns (secret, error); exactly one is
+    non-empty. A missing file, an unreadable file, an empty file or a
+    file without a ``uaeg_`` token is a fatal preflight error - a soak
+    may never degrade into a health-only run."""
+    if not path:
+        return None, "no --key-file given"
+    try:
+        text = Path(path).read_text()
+    except OSError as exc:
+        return None, f"key file {path} cannot be read ({exc.strerror})"
+    for word in text.split():
+        if word.startswith("uaeg_"):
+            return word, ""
+    return None, f"key file {path} contains no uaeg_ agent key"
+
+
+# ----------------------------------------------------------------------
+# Linux process identity (F4/F5/F6)
+# ----------------------------------------------------------------------
+def _boot_id() -> str:
+    """The current kernel boot id, or '' when /proc is unavailable."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def parse_stat_fields(stat: str) -> list[str] | None:
+    """Whitespace-split fields AFTER the comm of a /proc/<pid>/stat line:
+    index 0 = state, 1 = PPID, 2 = pgrp, 3 = session, ..., 19 = starttime
+    (field 22 of stat(5)). F6: the old parser read index 3 (session) and
+    called it the parent PID. Process names containing spaces and
+    parentheses are safe: comm is everything between the first '(' and
+    the LAST ')' (the trailing numeric fields never contain ')'), so
+    rsplit(')', 1) is the correct parse."""
+    if ")" not in stat:
+        return None
+    fields = stat.rsplit(")", 1)[1].split()
+    return fields or None
+
+
+def _proc_start_time(pid: int | None) -> int | None:
+    """Kernel start time (clock ticks) of a live process, or None
+    (mirrors uaeg.containment._proc_start_time)."""
+    if not pid:
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = parse_stat_fields(stat)
+    if fields is None or len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
 def server_pid() -> int | None:
     for cmd in (
         ["systemctl", "show", "-p", "MainPID", "--value", "uaeg"],
@@ -146,42 +259,79 @@ def server_pid() -> int | None:
     return None
 
 
-def server_identity() -> tuple[int, int] | None:
-    """(pid, kernel start ticks) - detects a restart even across a driver
-    restart (PID reuse is distinguished by the start time)."""
+def server_identity() -> tuple[int, int, str] | None:
+    """(pid, kernel start ticks, boot id) - F4: detects a server restart
+    even between two health probes and even across a driver restart, and
+    distinguishes an ordinary service restart (pid/start change, same
+    boot) from an OS reboot (boot id change)."""
     pid = server_pid()
     if pid is None:
         return None
+    start = _proc_start_time(pid)
+    return (pid, start if start is not None else 0, _boot_id())
+
+
+def identity_changed(prev: list, cur: list) -> bool:
+    """True when the persisted and observed identities prove a restart:
+    a PID change, a process start-time change (same boot, PID reuse) or
+    a boot-id change (OS reboot)."""
+    if prev[:2] != cur[:2]:
+        return True
+    return len(prev) > 2 and len(cur) > 2 and prev[2] != cur[2]
+
+
+def page_size() -> int:
+    """The kernel's page size in bytes (F6): os.sysconf replaces the
+    hardcoded 4-KiB assumption - 64-KiB-page hosts would otherwise
+    report RSS 16x too small."""
     try:
-        parts = open(f"/proc/{pid}/stat", encoding="ascii").read()
-        # field 22 (starttime) of the comm-parsed stat line
-        return (pid, int(parts.rsplit(")", 1)[1].split()[19]))
-    except (OSError, IndexError, ValueError):
-        return (pid, 0)
+        return os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError):
+        return 4096
+
+
+def _proc_entries() -> list[Path] | None:
+    try:
+        return list(Path("/proc").iterdir())
+    except OSError:
+        return None
 
 
 def proc_metric(pid: int | None) -> dict:
+    """F6: RSS (statm pages x ACTUAL page size), fd count and the number
+    of direct children (PPID match - index 1 after the comm, previously
+    misread as index 3 = session id). Disappearing processes yield None
+    fields; malformed /proc entries are skipped, never fatal."""
     if pid is None:
         return {"rss_kb": None, "fds": None, "children": None}
-    rss = fds = children = None
+    rss = fds = None
     try:
         with open(f"/proc/{pid}/statm", encoding="ascii") as fh:
-            rss = int(fh.read().split()[1]) * 4  # pages -> KiB
+            rss = int(fh.read().split()[1]) * page_size() // 1024
     except (OSError, IndexError, ValueError):
         pass
     try:
         fds = len(os.listdir(f"/proc/{pid}/fd"))
     except OSError:
         pass
-    try:
-        children = sum(
-            1 for p in Path("/proc").iterdir()
-            if p.name.isdigit()
-            and (p / "stat").exists()
-            and int((p / "stat").read_text().rsplit(")", 1)[1].split()[3]) == pid
-        )
-    except (OSError, IndexError, ValueError):
-        pass
+    children = None
+    entries = _proc_entries()
+    if entries is not None:
+        children = 0
+        for p in entries:
+            if not p.name.isdigit():
+                continue
+            try:
+                fields = parse_stat_fields((p / "stat").read_text())
+            except OSError:
+                continue  # process disappeared mid-scan
+            if not fields:
+                continue  # malformed stat: skip this entry, keep counting
+            try:
+                if int(fields[1]) == pid:  # index 1 = PPID (F6)
+                    children += 1
+            except ValueError:
+                continue
     return {"rss_kb": rss, "fds": fds, "children": children}
 
 
@@ -232,35 +382,125 @@ def _ro_connect(data_dir: Path) -> sqlite3.Connection | None:
         return None
 
 
-def stale_counts(data_dir: Path, cutoff_epoch: float) -> dict:
-    """Restart-reconciliation evidence (plan §4.6), computed against the
-    live database: after a restart, no job that was running before the
-    cut-off may still be reported 'running' without a live pid, and no
+# ----------------------------------------------------------------------
+# F5: restart reconciliation FAILS CLOSED. stale_counts() used to return
+# ZERO stale rows whenever the database was missing, unreadable or the
+# query failed - evidence errors were silently converted into "clean".
+# reconcile() returns an explicit status instead, and the evaluator
+# treats every non-'ok' status as UNKNOWN (never as zero stale rows).
+# ----------------------------------------------------------------------
+def _read_stamp_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return None
+
+
+def _job_survival(data_dir: Path, job_id: str, pid: int | None) -> str:
+    """Classify a 'running' job row observed after a restart:
+    'alive' (the persisted (boot_id, pid_start) stamps prove the SAME
+    process is still running - legitimately survived), 'dead' (the pid
+    is gone, or provably not our process), 'recycled' (a DIFFERENT
+    process now owns the pid - boot-id or start-time mismatch), or
+    'unknown' (F5C PID-reuse protection: the identity cannot be
+    established for a live pid - legacy unstamped rows - so survival
+    must never be claimed). Mirrors uaeg's own strict identity rule
+    (boot_id + pid + start time), never /proc/<pid> existence alone."""
+    if not pid:
+        return "dead"
+    stamp_dir = Path(data_dir) / "jobs" / str(job_id)
+    stamped_boot = _read_stamp_text(stamp_dir / "boot_id") or ""
+    stamped_start = _read_stamp_text(stamp_dir / "pid_start")
+    if not Path(f"/proc/{pid}").exists():
+        return "dead"
+    if stamped_start is None:
+        # Unstamped legacy row with a live pid: /proc existence proves
+        # nothing (the pid may be reused) - UNKNOWN, not survived.
+        return "unknown"
+    current_boot = _boot_id()
+    if stamped_boot and current_boot and stamped_boot != current_boot:
+        return "recycled"  # different kernel boot: the pid was reused
+    try:
+        expected = int(stamped_start)
+    except ValueError:
+        return "unknown"
+    live_start = _proc_start_time(pid)
+    if live_start is None:
+        return "dead"
+    return "alive" if live_start == expected else "recycled"
+
+
+def reconcile(data_dir: Path, cutoff_epoch: float) -> dict:
+    """Restart-reconciliation evidence (plan §4.6, F5), computed against
+    the live database with an EXPLICIT status:
+
+      ok                - counts are valid (PASS requires this and zero
+                          stale rows)
+      db-unavailable    - no database file at all
+      db-unreadable     - the file cannot be opened (permissions/IO)
+      db-corrupt        - opened but not a usable SQLite database
+      query-failed      - the query failed (missing tables/columns, ...)
+      identity-unproven - a 'running' job's process identity cannot be
+                          established (PID reuse protection)
+
+    After a restart, no job that was running before the cut-off may
+    still be reported 'running' without a PROVEN live process, and no
     session opened before the cut-off may still be 'open'. Jobs that
-    legitimately survive a restart (reattached, live pid) are expected to
-    still be 'running' - they are excluded by the pid liveness check.
+    legitimately survive a restart (reattached, identity proven) stay
+    'running' and are excluded. Unavailable evidence is UNKNOWN - it is
+    never zero.
     Blind spot (documented): the cut-off is the last successful health
     check before the outage, so jobs spawned in the final sampling
     interval (<= 10 s) before the crash escape the count."""
-    cutoff = dt.datetime.fromtimestamp(
-        cutoff_epoch, dt.timezone.utc).isoformat(timespec="milliseconds")
-    out = {"stale_running_jobs": 0, "stale_open_sessions": 0}
-    con = _ro_connect(data_dir)
-    if con is None:
+    data_dir = Path(data_dir)
+    db = data_dir / "uaeg.db"
+    out: dict = {"status": "ok", "stale_running_jobs": None,
+                 "stale_open_sessions": None}
+    if not db.is_file():
+        out["status"] = "db-unavailable"
+        out["detail"] = f"{db} not found - reconciliation evidence is " \
+                        "UNKNOWN, not clean"
         return out
     try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        out["status"] = "db-unreadable"
+        out["detail"] = f"cannot open {db}: {exc}"
+        return out
+    try:
+        cutoff = dt.datetime.fromtimestamp(
+            cutoff_epoch, dt.timezone.utc).isoformat(timespec="milliseconds")
+        out["running_jobs_at_check"] = con.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]
         rows = con.execute(
-            "SELECT pid FROM jobs WHERE status='running' AND started_at < ?",
-            (cutoff,)).fetchall()
-        for (pid,) in rows:
-            if pid and Path(f"/proc/{pid}").exists():
-                continue  # survived the restart and is genuinely alive
-            out["stale_running_jobs"] += 1
+            "SELECT job_id, pid FROM jobs WHERE status='running' "
+            "AND started_at < ?", (cutoff,)).fetchall()
+        stale: list[str] = []
+        unproven: list[str] = []
+        for job_id, pid in rows:
+            verdict = _job_survival(data_dir, job_id, pid)
+            if verdict in ("dead", "recycled"):
+                stale.append(str(job_id))
+            elif verdict == "unknown":
+                unproven.append(str(job_id))
+        out["unproven_running_jobs"] = unproven
+        if unproven:
+            out["status"] = "identity-unproven"
+            out["detail"] = ("process identity cannot be established for "
+                             "running job(s): " + ", ".join(unproven))
+        out["stale_running_jobs"] = len(stale)
         out["stale_open_sessions"] = con.execute(
             "SELECT COUNT(*) FROM sessions WHERE status='open' "
             "AND created_at < ?", (cutoff,)).fetchone()[0]
-    except sqlite3.Error:
-        pass
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if ("not a database" in msg or "malformed" in msg
+                or "encrypted" in msg):
+            out["status"] = "db-corrupt"
+            out["detail"] = f"database is not readable as SQLite: {exc}"
+        else:  # e.g. "no such table", "no such column", I/O errors
+            out["status"] = "query-failed"
+            out["detail"] = f"reconciliation query failed: {exc}"
     finally:
         con.close()
     return out
@@ -367,6 +607,128 @@ def _health_tail(mdir: Path) -> dict | None:
         except ValueError:
             continue
     return last
+
+
+# ----------------------------------------------------------------------
+# F4: restart events carry an explicit type and reconciliation evidence
+# ----------------------------------------------------------------------
+def build_restart_event(detected: str, gap_start: float, recovered_at: float,
+                        data_dir: Path, prev_identity=None,
+                        new_identity=None) -> dict:
+    """Build one restart event. 'type' distinguishes an OS reboot (boot
+    id change) from an ordinary service restart - an OS reboot is NEVER
+    inferred from a service restart (F3D) - and the reconciliation
+    evidence is the structured F5 result (never a bare zero)."""
+    evt: dict = {
+        "ts": utcnow(),
+        "detected": detected,
+        "gap_start": gap_start,
+        "recovered_at": recovered_at,
+        "down_s": round(recovered_at - gap_start, 1),
+    }
+    old = list(prev_identity) if prev_identity else None
+    new = list(new_identity) if new_identity else None
+    if old:
+        evt["server_before"] = old
+    if new:
+        evt["server_after"] = new
+    boot_changed = bool(
+        old and new and len(old) > 2 and len(new) > 2 and old[2] != new[2])
+    evt["type"] = "os-reboot" if boot_changed else "service-restart"
+    evt.update(reconcile(Path(data_dir), gap_start))
+    return evt
+
+
+class ServerRestartTracker:
+    """F4: a server restart that completes ENTIRELY between two health
+    probes (every sampled check HTTP 200) is still detected. Every probe
+    also observes the server's (boot id, pid, start ticks) identity and
+    compares it with the PERSISTED identity BEFORE overwriting it, so
+    restart events are recorded even when the health polling interval
+    missed the outage. Events and identities survive driver
+    interruptions (state.json + restarts.jsonl)."""
+
+    def __init__(self, state: SoakState, restarts_path: Path, data_dir: Path,
+                 last_health: dict | None):
+        self.state = state
+        self.restarts_path = Path(restarts_path)
+        self.data_dir = Path(data_dir)
+        self.episode = ServerWatch(last_health)
+        self._prev: list | None = state.data.get("server")
+
+    def _adopt(self, identity: list, *, save: bool = True) -> None:
+        """Persist the new identity - only AFTER the previous identity
+        was fully processed (compared, and any restart event recorded)."""
+        self._prev = identity
+        self.state.data["server"] = identity
+        if save:
+            self.state.save()
+
+    def observe_health(self, ok: bool, ts: float) -> dict | None:
+        """Process one health result plus one identity observation.
+        Returns the restart event dict when one was recorded, else
+        None. Identity None (server identity unavailable) keeps the
+        previous identity - it never fabricates a restart nor hides one."""
+        evt = self.episode.observe(ok, ts)
+        identity = server_identity()
+        if evt is not None:
+            rec = build_restart_event(
+                "health-episode-recovery", evt["gap_start"],
+                evt["recovered_at"], self.data_dir,
+                prev_identity=self._prev, new_identity=identity)
+            jline(self.restarts_path, rec)
+            if identity is not None:
+                self._adopt(list(identity))
+            return rec
+        # No bad->good transition: check whether the server restarted
+        # entirely BETWEEN two probes (F4) - invisible to the health
+        # series because every sample returned HTTP 200.
+        if identity is None:
+            return None
+        cur = list(identity)
+        if self._prev is None:
+            self._adopt(cur)
+            return None
+        if identity_changed(self._prev, cur):
+            gap_start = (self.episode.last_ok
+                         if self.episode.last_ok is not None
+                         else ts - HEALTH_INTERVAL_S)
+            rec = build_restart_event(
+                "identity-change-between-probes", gap_start, ts,
+                self.data_dir, prev_identity=self._prev, new_identity=cur)
+            jline(self.restarts_path, rec)
+            self._adopt(cur)
+            return rec
+        return None
+
+
+def note_restart_during_downtime(state: SoakState, mdir: Path,
+                                data_dir: Path) -> dict | None:
+    """F4: a server restart that happened entirely while the DRIVER was
+    down is detected by identity change (boot id / pid / start ticks)
+    against the identity persisted in the soak state, and recorded with
+    reconciliation evidence that survives the interruption. Recorded
+    only when the last recorded health state was GOOD - otherwise the
+    episode-recovery path records the restart (with this pre-restart
+    identity) as soon as the server recovers."""
+    prev = state.data.get("server")
+    current = server_identity()
+    if not prev or current is None:
+        return None
+    cur = list(current)
+    if not identity_changed(prev, cur):
+        return None
+    tail = _health_tail(mdir)
+    if tail is None or tail.get("status") != 200:
+        return None
+    cutoff = parse_ts(tail["ts"])
+    rec = build_restart_event(
+        "identity-change-during-gap", cutoff, time.time(), data_dir,
+        prev_identity=prev, new_identity=cur)
+    jline(mdir / "restarts.jsonl", rec)
+    state.data["server"] = cur
+    state.save()
+    return rec
 
 
 class Workload:
@@ -566,14 +928,15 @@ async def run_driver(args) -> int:
     mdir = Path(args.metrics_dir)
     mdir.mkdir(parents=True, exist_ok=True)
     state = SoakState(Path(args.state_file))
-    now = time.time()
-    last_seen = state.data.get("last_seen_epoch")
-    state.start(now)
-    if last_seen is not None:
-        state.note_interruption(max(0.0, now - last_seen))
-    deadline = state.data["start_epoch"] + args.duration_days * 86400
 
-    # ---- TLS trust anchor (closure fix S1): fail closed, never off. ----
+    # ------------------------------------------------------------------
+    # PREFLIGHT (F1/F2): NOTHING is persisted and the soak clock is NEVER
+    # started until every mandatory check below has succeeded. A failed
+    # preflight must not create or advance start_epoch, append
+    # interruption history, or otherwise consume soak duration - a
+    # previously recorded valid soak state is left byte-identical.
+    # ------------------------------------------------------------------
+    # 1. TLS trust anchor (closure fix S1): fail closed, never off.
     ca = resolve_tls_ca(args)
     if ca is None:
         print(
@@ -585,7 +948,46 @@ async def run_driver(args) -> int:
             "the self-signed pair the service generated) and re-run.",
             file=sys.stderr)
         return 2
-    ctx = tls_context(ca)
+    # 2. the anchor must actually validate as a certificate (F1: a
+    #    garbage/corrupt anchor is a preflight failure, not a runtime one)
+    try:
+        ctx = tls_context(ca)
+    except (ssl.SSLError, OSError) as exc:
+        print(f"soak driver: TLS trust anchor {ca} is not a loadable "
+              f"certificate ({exc!r}) - refusing to run.",
+              file=sys.stderr)
+        return 2
+    # 3. authenticated MCP workload is MANDATORY (F2): a health-only run
+    #    is NOT a UAEG soak and may never be reported as one.
+    secret, key_error = read_key_file(args.key_file)
+    if secret is None:
+        print(f"soak driver: {key_error} - an authenticated MCP workload is "
+              "mandatory; refusing to run a health-only soak.",
+              file=sys.stderr)
+        return 2
+    # 4. MCP initialization must succeed (a rejected key fails here)
+    client = httpx.AsyncClient(verify=ctx, timeout=120)
+    session = McpSession(client, port=int(args.base_url.rsplit(":", 1)[1]),
+                         secret=secret)
+    try:
+        await session.initialize()
+    except Exception as exc:  # noqa: BLE001 - fatal preflight error (F2)
+        await client.aclose()
+        print(f"soak driver: MCP initialization failed ({exc!r}) - an "
+              "authenticated workload is mandatory; refusing to run a "
+              "health-only soak.", file=sys.stderr)
+        return 2
+
+    # ------------------------------------------------------------------
+    # PREFLIGHT COMPLETE - the soak clock starts/resumes only here (F1).
+    # Resumability is preserved: an existing start_epoch is NEVER reset;
+    # the driver gap since last_seen is recorded as an interruption.
+    # ------------------------------------------------------------------
+    now = time.time()
+    last_seen = state.data.get("last_seen_epoch")
+    state.start(now)
+    if last_seen is not None:
+        state.note_interruption(max(0.0, now - last_seen))
     state.data["tls"] = {
         "ca": str(ca),
         "sha256": hashlib.sha256(ca.read_bytes()).hexdigest(),
@@ -593,26 +995,7 @@ async def run_driver(args) -> int:
                  "off - the anchor is the pinned server identity)",
     }
     state.save()
-
-    secret = None
-    if args.key_file:
-        text = Path(args.key_file).read_text()
-        for word in text.split():
-            if word.startswith("uaeg_"):
-                secret = word
-                break
-    session = None
-    client = None
-    if secret:
-        client = httpx.AsyncClient(verify=ctx, timeout=120)
-        session = McpSession(client, port=int(args.base_url.rsplit(":", 1)[1]),
-                             secret=secret)
-        try:
-            await session.initialize()
-        except Exception as exc:  # noqa: BLE001
-            print(f"warning: MCP initialize failed ({exc!r}); "
-                  "requests will be recorded as errors", file=sys.stderr)
-            session = None
+    deadline = state.data["start_epoch"] + args.duration_days * 86400
 
     workload = Workload(mdir, session, args.base_url, ctx,
                         mdir / "errors.jsonl", state, Path(args.data_dir))
@@ -621,29 +1004,19 @@ async def run_driver(args) -> int:
     day_path = mdir / "days.jsonl"
     restarts_path = mdir / "restarts.jsonl"
 
-    # Health episode tracking continues across driver restarts from the
-    # recorded tail (S2/S4).
-    watch = ServerWatch(_health_tail(mdir))
+    # F4: a restart that happened entirely while the driver was down is
+    # detected from the persisted identity before the tracker takes over.
+    down_evt = note_restart_during_downtime(state, mdir, Path(args.data_dir))
+    if down_evt is not None:
+        print(f"soak driver: server restart during driver downtime recorded "
+              f"(type {down_evt.get('type')}, reconciliation "
+              f"{down_evt.get('status')}, stale jobs="
+              f"{down_evt.get('stale_running_jobs')}, stale sessions="
+              f"{down_evt.get('stale_open_sessions')})", flush=True)
 
-    # A server restart that happened entirely while the driver was down
-    # is detected by identity change (pid + start ticks); only when the
-    # last recorded health state was GOOD (otherwise the episode path
-    # below records it on recovery).
-    prev_server = state.data.get("server")
-    current = server_identity()
-    if prev_server and current and prev_server != current:
-        tail = _health_tail(mdir)
-        if tail is not None and tail.get("status") == 200:
-            cutoff = parse_ts(tail["ts"])
-            evt = {
-                "ts": utcnow(), "detected": "identity-change-during-gap",
-                "gap_start": cutoff, "recovered_at": time.time(),
-                **stale_counts(Path(args.data_dir), cutoff)}
-            jline(restarts_path, evt)
-            print(f"soak driver: server restart during driver downtime "
-                  f"recorded (stale jobs={evt['stale_running_jobs']}, "
-                  f"stale sessions={evt['stale_open_sessions']})", flush=True)
-            watch = ServerWatch({"status": 200, "ts": tail["ts"]})
+    # Health episodes (S2/S4) + between-probe identity checks (F4).
+    tracker = ServerRestartTracker(state, restarts_path, Path(args.data_dir),
+                                    _health_tail(mdir))
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -681,19 +1054,14 @@ async def run_driver(args) -> int:
             if now - last_health >= HEALTH_INTERVAL_S:
                 last_health = now
                 ok = await workload.health_once()
-                evt = watch.observe(ok, time.time())
-                if evt:
-                    rec = {
-                        "ts": utcnow(), "detected": "health-episode-recovery",
-                        "gap_start": evt["gap_start"],
-                        "recovered_at": evt["recovered_at"],
-                        "down_s": round(evt["recovered_at"] - evt["gap_start"], 1),
-                        **stale_counts(Path(args.data_dir), evt["gap_start"])}
-                    jline(restarts_path, rec)
+                rec = tracker.observe_health(ok, time.time())
+                if rec is not None:
                     print(f"soak driver: server restart observed "
-                          f"(down {rec['down_s']}s, stale jobs="
-                          f"{rec['stale_running_jobs']}, stale sessions="
-                          f"{rec['stale_open_sessions']})", flush=True)
+                          f"(detected {rec['detected']}, type "
+                          f"{rec.get('type')}, down {rec['down_s']}s, "
+                          f"reconciliation {rec.get('status')}, stale jobs="
+                          f"{rec.get('stale_running_jobs')}, stale sessions="
+                          f"{rec.get('stale_open_sessions')})", flush=True)
             if session and now - last_mcp >= mcp_period:
                 last_mcp = now
                 await workload.mcp_once()
@@ -705,6 +1073,24 @@ async def run_driver(args) -> int:
                 await workload.pty_cycle()
                 await workload.long_shell_ensure()
                 await workload.long_shell_keepalive()
+            # daily `uaeg doctor --json` snapshot, taken at the FIRST loop
+            # pass of each new UTC day (not only at a 5-min metric tick, so
+            # a short final day still leaves doctor evidence) and run in a
+            # worker thread so the 10 s health cadence never stalls.
+            day = dt.datetime.now(dt.timezone.utc).day
+            if day != last_doctor_day:
+                last_doctor_day = day
+                try:
+                    out = await asyncio.to_thread(
+                        subprocess.run,
+                        ["uaeg", "doctor", "--json"],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    jline(day_path, {"ts": utcnow(),
+                                     "rc": out.returncode,
+                                     "doctor": out.stdout[:20000]})
+                except OSError:
+                    pass
             if now - last_metric >= METRIC_INTERVAL_S:
                 last_metric = now
                 if random.random() < 0.5 or pid is None:
@@ -714,20 +1100,6 @@ async def run_driver(args) -> int:
                 jline(store_path, {"ts": utcnow(),
                                    **storage_metric(Path(args.data_dir))})
                 workload.poll_long_shells()
-                state.data["server"] = list(server_identity() or (None, None))
-                day = dt.datetime.now(dt.timezone.utc).day
-                if day != last_doctor_day:
-                    last_doctor_day = day
-                    try:
-                        out = subprocess.run(
-                            ["uaeg", "doctor", "--json"],
-                            capture_output=True, text=True, timeout=60,
-                        )
-                        jline(day_path, {"ts": utcnow(),
-                                         "rc": out.returncode,
-                                         "doctor": out.stdout[:20000]})
-                    except OSError:
-                        pass
                 state.data["last_seen_epoch"] = time.time()
                 state.save()
         except Exception as exc:  # noqa: BLE001 - the driver survives everything
@@ -744,7 +1116,9 @@ async def run_driver(args) -> int:
 
 
 # ----------------------------------------------------------------------
-# Evaluation (plan §4) - PASS only after the FULL duration elapsed.
+# Evaluation (plan §4) - PASS only after the FULL duration has elapsed
+# AND the recorded evidence demonstrates the PLANNED workload (F3):
+# elapsed wall-clock time alone was never sufficient.
 # ----------------------------------------------------------------------
 def _series(path: Path) -> list[dict]:
     if not path.is_file():
@@ -758,6 +1132,29 @@ def _series(path: Path) -> list[dict]:
     return out
 
 
+def _malformed(path: Path) -> int:
+    """Count non-empty lines that are not valid JSON (F3B: malformed
+    evidence is rejected explicitly, never silently skipped)."""
+    if not path.is_file():
+        return 0
+    bad = 0
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            json.loads(line)
+        except ValueError:
+            bad += 1
+    return bad
+
+
+def _row_ts(row: dict) -> float | None:
+    try:
+        return parse_ts(row["ts"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def evaluate(args) -> int:
     mdir = Path(args.metrics_dir)
     state = SoakState(Path(args.state_file))
@@ -765,11 +1162,14 @@ def evaluate(args) -> int:
     if not start:
         print("IN PROGRESS: no soak state found (run the driver first)")
         return 2
-    elapsed_days = (time.time() - start) / 86400
-    if elapsed_days < args.duration_days:
-        print(f"IN PROGRESS: {elapsed_days:.2f} of {args.duration_days} days "
-              "elapsed - a soak can only PASS after the full 14 days")
+    end = start + args.duration_days * 86400
+    now = time.time()
+    if now < end:
+        print(f"IN PROGRESS: {(now - start) / 86400:.2f} of "
+              f"{args.duration_days} days elapsed - a soak can only PASS "
+              "after the full duration")
         return 2
+    elapsed_days = (now - start) / 86400
 
     failures: list[str] = []
     proc = _series(mdir / "process.jsonl")
@@ -778,40 +1178,215 @@ def evaluate(args) -> int:
     errors = _series(mdir / "errors.jsonl")
     restarts = _series(mdir / "restarts.jsonl")
     shell_events = _series(mdir / "sessions.jsonl")
+    days = _series(mdir / "days.jsonl")
     counts = state.data.get("counts") or {}
 
-    # 1. RSS drift <= 20% from the day-1 baseline (after warm-up).
+    # Malformed evidence is rejected (F3B).
+    for name in ("process", "storage", "health", "errors", "restarts",
+                 "sessions", "days"):
+        bad = _malformed(mdir / f"{name}.jsonl")
+        if bad:
+            failures.append(f"{bad} malformed evidence line(s) in "
+                            f"{name}.jsonl - evidence must be clean")
+
+    # Explained downtime (F3B): RECORDED driver interruptions and recorded
+    # restart windows are legitimate coverage holes; anything else is an
+    # unexplained monitoring gap. A restart window explains at most
+    # RESTART_WINDOW_EXPLAIN_CAP_S of gap (see constant).
+    explained: list[tuple[float, float]] = []
+    for iv in state.data.get("interruptions", []):
+        try:
+            ended = parse_ts(iv["ended_utc"])
+            explained.append((ended - float(iv["gap_seconds"]), ended))
+        except (KeyError, TypeError, ValueError):
+            pass
+    for e in restarts:
+        g, r = e.get("gap_start"), e.get("recovered_at")
+        if isinstance(g, (int, float)) and isinstance(r, (int, float)) \
+                and r > g:
+            explained.append((g, min(r, g + RESTART_WINDOW_EXPLAIN_CAP_S)))
+
+    def _explained_overlap(t0: float, t1: float) -> float:
+        return sum(max(0.0, min(t1, r) - max(t0, g)) for g, r in explained)
+
+    def _in_explained(t0: float, t1: float) -> bool:
+        return any(g < t1 and r > t0 for g, r in explained)
+
+    # ---- F3A: workload attempts against the plan §2 rates. The
+    # persisted counters are per WORKLOAD ATTEMPT (health probe, MCP
+    # request, background job, PTY cycle), never per internal MCP
+    # subcall; anything below the floor means the planned workload did
+    # not run, whatever the wall clock says.
+    for kind, per_day in PLAN_RATES_PER_DAY.items():
+        expected = per_day * args.duration_days
+        required = math.ceil(expected * WORKLOAD_COVERAGE_FLOOR)
+        got = counts.get(kind, 0)
+        if got < required:
+            failures.append(
+                f"insufficient {kind} attempts: {got} recorded, {required} "
+                f"required (plan §2 rate {per_day}/day over "
+                f"{args.duration_days:.2f} days at a "
+                f"{int(WORKLOAD_COVERAGE_FLOOR * 100)}% coverage floor)")
+    if not counts.get("pty_long"):
+        failures.append("no long-shell workload attempts recorded - the "
+                        "plan §2 long-lived shell population never ran")
+
+    # ---- F3B: timestamp-based metric coverage - across the complete
+    # soak window, per UTC day, with bounded gaps. The samples planned by
+    # §3 are health every 10 s and process/storage every 5 min.
+    def _check_series_coverage(name: str, rows: list[dict],
+                               interval_s: int) -> None:
+        if not rows:
+            failures.append(f"no {name} metric samples recorded - "
+                            f"{name}.jsonl is missing or empty")
+            return
+        pts = sorted(t for t in (_row_ts(r) for r in rows)
+                     if t is not None and start <= t <= end)
+        if not pts:
+            failures.append(f"no {name} metric samples inside the soak "
+                            "window")
+            return
+        expected_total = ((end - start) - _explained_overlap(start, end)) \
+            / interval_s
+        required_total = math.ceil(expected_total * METRIC_COVERAGE_FLOOR)
+        if len(pts) < required_total:
+            failures.append(
+                f"{name} metric coverage: {len(pts)} samples, "
+                f"{required_total} required over the soak window "
+                f"({int(METRIC_COVERAGE_FLOOR * 100)}% of the plan §3 "
+                f"{interval_s}s rate, downtime-adjusted)")
+        # per-UTC-day windows
+        day_counts: dict[dt.date, int] = {}
+        for t in pts:
+            key = dt.datetime.fromtimestamp(t, dt.timezone.utc).date()
+            day_counts[key] = day_counts.get(key, 0) + 1
+        d = dt.datetime.fromtimestamp(start, dt.timezone.utc).date()
+        last_d = dt.datetime.fromtimestamp(end, dt.timezone.utc).date()
+        while d <= last_d:
+            ds = dt.datetime(d.year, d.month, d.day,
+                             tzinfo=dt.timezone.utc).timestamp()
+            w0, w1 = max(ds, start), min(ds + 86400, end)
+            if w1 > w0:
+                exp_d = (w1 - w0 - _explained_overlap(w0, w1)) / interval_s
+                req_d = math.ceil(exp_d * METRIC_COVERAGE_FLOOR)
+                got_d = day_counts.get(d, 0)
+                if exp_d >= 1 and got_d < req_d:
+                    failures.append(f"{name} metric coverage for {d}: "
+                                    f"{got_d} samples, {req_d} required")
+            d += dt.timedelta(days=1)
+        # unexplained gaps
+        max_gap = MAX_GAP_INTERVALS * interval_s
+        worst_gap, worst_at = 0.0, None
+        prev_t = pts[0]
+        for t in pts[1:]:
+            if t - prev_t > max_gap and not _in_explained(prev_t, t) \
+                    and t - prev_t > worst_gap:
+                worst_gap, worst_at = t - prev_t, prev_t
+            prev_t = t
+        if worst_at is not None:
+            failures.append(
+                f"unexplained {name} metric gap of {worst_gap:.0f}s after "
+                f"{dt.datetime.fromtimestamp(worst_at, dt.timezone.utc)}"
+                f" (maximum tolerated {max_gap}s; recorded driver "
+                "interruptions and restart windows are excluded)")
+        # the monitoring must start and end with the soak
+        if pts[0] - start > max_gap and not _in_explained(start, pts[0]):
+            failures.append(f"{name} monitoring started {pts[0] - start:.0f}s "
+                           "after the soak began")
+        if end - pts[-1] > max_gap and not _in_explained(pts[-1], end):
+            failures.append(f"{name} monitoring ended {end - pts[-1]:.0f}s "
+                            "before the soak deadline")
+
+    _check_series_coverage("process", proc, METRIC_INTERVAL_S)
+    _check_series_coverage("storage", store, METRIC_INTERVAL_S)
+    _check_series_coverage("health", health, HEALTH_INTERVAL_S)
+
+    # ---- F3C: daily `uaeg doctor --json` snapshots - one per UTC
+    # calendar day covered by the soak (sub-minute edge slivers aside).
+    day_rows: dict[dt.date, list[dict]] = {}
+    for r in days:
+        t = _row_ts(r)
+        if t is not None:
+            day_rows.setdefault(dt.datetime.fromtimestamp(
+                t, dt.timezone.utc).date(), []).append(r)
+    expected_days: list[dt.date] = []
+    d = dt.datetime.fromtimestamp(start, dt.timezone.utc).date()
+    while d <= dt.datetime.fromtimestamp(end, dt.timezone.utc).date():
+        ds = dt.datetime(d.year, d.month, d.day,
+                         tzinfo=dt.timezone.utc).timestamp()
+        if min(ds + 86400, end) - max(ds, start) >= DOCTOR_DAY_MIN_OVERLAP_S:
+            expected_days.append(d)
+        d += dt.timedelta(days=1)
+    for d in expected_days:
+        rows_d = day_rows.get(d, [])
+        if not rows_d:
+            failures.append(f"no doctor snapshot for {d} - daily "
+                            "`uaeg doctor --json` evidence is mandatory "
+                            "(plan §3)")
+        else:
+            bad = [r for r in rows_d if r.get("rc") != 0]
+            if bad:
+                failures.append(f"doctor snapshot for {d} exited "
+                                f"rc={bad[0].get('rc')}")
+
+    # 1. RSS drift <= 20% from the day-1 baseline, measured over the
+    #    timestamp-defined FINAL 24 HOURS of the soak (F7: the old
+    #    proc[-96:] slice was ~8 h of 5-minute samples mislabelled as the
+    #    last day). The measurement window must be COMPLETE before the
+    #    drift criterion applies.
     day1 = [r["rss_kb"] for r in proc
-            if r.get("rss_kb") and parse_ts(r["ts"]) - start <= 86400]
-    last = [r["rss_kb"] for r in proc[-96:] if r.get("rss_kb")]
-    if day1 and last:
+            if r.get("rss_kb") and start <= (_row_ts(r) or 0) <= start + 86400]
+    rss_w0 = max(start, end - 86400)
+    rss_pts = [r["rss_kb"] for r in proc
+               if r.get("rss_kb") and rss_w0 <= (_row_ts(r) or -1) <= end]
+    rss_expected = ((end - rss_w0)
+                    - _explained_overlap(rss_w0, end)) / METRIC_INTERVAL_S
+    rss_required = math.ceil(rss_expected * METRIC_COVERAGE_FLOOR)
+    if not day1:
+        failures.append("insufficient RSS samples for the day-1 baseline")
+    elif len(rss_pts) < rss_required:
+        failures.append(
+            f"insufficient RSS coverage in the final 24h window "
+            f"({len(rss_pts)}/{rss_required} samples) - the measurement "
+            "window must be complete before the drift criterion applies")
+    else:
         base = sorted(day1)[len(day1) // 2]
-        worst = max(last)
+        worst = max(rss_pts)
         if base and worst > base * 1.20:
             failures.append(f"RSS grew {100 * (worst / base - 1):.0f}% "
-                            f"(baseline {base} KiB, last-day max {worst} KiB; "
-                            "budget 20%)")
-    else:
-        failures.append("insufficient RSS samples")
+                            f"(baseline {base} KiB, final-24h max {worst} "
+                            "KiB; budget 20%)")
 
-    # 2. fd count: no monotonic growth over the final 72 h.
-    recent = [r["fds"] for r in proc
+    # 2. fd count: no monotonic growth over the timestamp-defined FINAL
+    #    72 HOURS (F3E: the old check accepted 24 samples - ~2 h of
+    #    5-minute data - as "the final 72h"). Coverage of the window is
+    #    validated before the growth criterion applies.
+    fd_w0 = max(start, end - 3 * 86400)
+    fd_pts = [r["fds"] for r in proc
               if r.get("fds") is not None
-              and parse_ts(r["ts"]) - start >= elapsed_days * 86400 - 3 * 86400]
-    if len(recent) >= 24:
-        half = len(recent) // 2
-        if max(recent[:half]) > 0 and min(recent[half:]) > max(recent[:half]) * 1.5:
-            failures.append(f"fd count grew over the final 72h "
-                            f"(first-half max {max(recent[:half])}, "
-                            f"second-half min {min(recent[half:])})")
+              and fd_w0 <= (_row_ts(r) or -1) <= end]
+    fd_expected = ((end - fd_w0)
+                   - _explained_overlap(fd_w0, end)) / METRIC_INTERVAL_S
+    fd_required = math.ceil(fd_expected * METRIC_COVERAGE_FLOOR)
+    if len(fd_pts) < fd_required:
+        failures.append(
+            f"insufficient fd coverage in the final 72h window "
+            f"({len(fd_pts)}/{fd_required} samples) - the window must be "
+            "complete before the growth criterion applies")
     else:
-        failures.append("insufficient fd samples for the 72h window")
+        half = len(fd_pts) // 2
+        if half >= 1 and max(fd_pts[:half]) > 0 \
+                and min(fd_pts[half:]) > max(fd_pts[:half]) * 1.5:
+            failures.append(f"fd count grew over the final 72h "
+                            f"(first-half max {max(fd_pts[:half])}, "
+                            f"second-half min {min(fd_pts[half:])})")
 
-    # 3. DB size bounded by retention (last 7 days).
-    db = [(parse_ts(r["ts"]), r["db_bytes"]) for r in store if r.get("db_bytes")]
+    # 3. DB size bounded by retention (last 7 days of the window).
+    db = [(t, r["db_bytes"]) for r in store
+          if r.get("db_bytes") and (t := _row_ts(r)) is not None]
     if db:
-        cutoff = time.time() - 7 * 86400
-        window = [v for t, v in db if t >= cutoff]
+        cutoff = end - 7 * 86400
+        window = [v for t, v in db if cutoff <= t <= end]
         if window and max(window) > min(window) * 1.5 and min(window) > 10_000_000:
             failures.append(f"DB size trend is monotonically growing over the "
                             f"last 7 days ({min(window)} -> {max(window)} bytes)")
@@ -857,13 +1432,15 @@ def evaluate(args) -> int:
     in_episode = False
     worst_episode = 0.0
     for r in health:
-        ts = parse_ts(r["ts"])
+        t = _row_ts(r)
+        if t is None:
+            continue
         ok = r.get("status") == 200
         if ok:
             if in_episode:
-                worst_episode = max(worst_episode, ts - last_good)
+                worst_episode = max(worst_episode, t - last_good)
                 in_episode = False
-            last_good = ts
+            last_good = t
         elif last_good is not None:
             in_episode = True
     if health and health[-1].get("status") != 200:
@@ -875,15 +1452,68 @@ def evaluate(args) -> int:
                         f"healthy to recovered; budget "
                         f"{EPISODE_RECOVERY_BUDGET_S}s incl. sampling slack)")
 
-    # 6. Interrupted jobs/sessions reconciled after every restart: every
-    # recorded restart event must show zero stale rows.
+    # 6. Restart evidence (F3D + F5B): not one lucky restart event - the
+    # planned SCHEDULE must be evidenced (daily service restarts, the
+    # day-7 OS reboot, active jobs during >= 2 restarts), every restart
+    # must show SUCCESSFUL reconciliation (zero stale rows), and UNKNOWN
+    # reconciliation evidence (missing/corrupt DB, unproven identity,
+    # missing status) can never produce a PASS.
     if restarts:
         for i, evt in enumerate(restarts):
-            if evt.get("stale_running_jobs") or evt.get("stale_open_sessions"):
+            status = evt.get("status")
+            stale_jobs = evt.get("stale_running_jobs")
+            stale_sessions = evt.get("stale_open_sessions")
+            if status != "ok":
+                failures.append(
+                    f"restart #{i + 1} reconciliation evidence is UNKNOWN "
+                    f"(status={status!r}) - unavailable evidence is not "
+                    "clean reconciliation; a PASS requires successful "
+                    "reconciliation for every recorded restart")
+            elif stale_jobs or stale_sessions:
                 failures.append(
                     f"restart #{i + 1} left unreconciled rows "
-                    f"(stale running jobs={evt.get('stale_running_jobs')}, "
-                    f"stale open sessions={evt.get('stale_open_sessions')})")
+                    f"(stale running jobs={stale_jobs}, "
+                    f"stale open sessions={stale_sessions})")
+        # daily service restarts: one typed event per FULL UTC day
+        evt_days = set()
+        for evt in restarts:
+            if evt.get("type") == "service-restart":
+                t = _row_ts(evt)
+                if t is not None:
+                    evt_days.add(dt.datetime.fromtimestamp(
+                        t, dt.timezone.utc).date())
+        d = dt.datetime.fromtimestamp(start, dt.timezone.utc).date()
+        while d <= dt.datetime.fromtimestamp(end, dt.timezone.utc).date():
+            ds = dt.datetime(d.year, d.month, d.day,
+                             tzinfo=dt.timezone.utc).timestamp()
+            if ds >= start and ds + 86400 <= end and d not in evt_days:
+                failures.append(f"no service-restart evidence for {d} "
+                                "(plan §2: daily restarts; partial first/"
+                                "last days are exempt)")
+            d += dt.timedelta(days=1)
+        # day-7 OS reboot: explicit boot-id evidence only - an ordinary
+        # service restart is never inferred to be a reboot (F3D)
+        if args.duration_days >= 7:
+            w0, w1 = start + 6 * 86400, start + 8 * 86400
+            reboot = any(
+                evt.get("type") == "os-reboot"
+                and (t := _row_ts(evt)) is not None and w0 <= t <= w1
+                for evt in restarts)
+            if not reboot:
+                failures.append(
+                    "no OS-reboot evidence in the day-7 window ("
+                    f"{dt.datetime.fromtimestamp(w0, dt.timezone.utc)} .. "
+                    f"{dt.datetime.fromtimestamp(w1, dt.timezone.utc)}) - "
+                    "an ordinary service restart is not an OS reboot "
+                    "(plan §2)")
+        # active jobs present during >= 2 restart tests (plan §2)
+        with_jobs = sum(1 for evt in restarts
+                        if (evt.get("running_jobs_at_check") or 0) >= 1)
+        if with_jobs < 2:
+            failures.append(
+                f"the restart tests exercised active jobs during only "
+                f"{with_jobs} restart(s) - plan §2 requires active jobs "
+                "present during >= 2 restarts")
     else:
         failures.append("no restart evidence recorded - plan §2 requires "
                         "daily restarts and a day-7 reboot")
@@ -922,14 +1552,19 @@ def evaluate(args) -> int:
                         "closure event (driver state or workload defect)")
 
     inter = state.data.get("interruptions", [])
+    svc = sum(1 for e in restarts if e.get("type") == "service-restart")
+    reboots = sum(1 for e in restarts if e.get("type") == "os-reboot")
     print(f"duration          : {elapsed_days:.2f} days "
           f"({len(inter)} driver interruption(s))")
     print(f"samples           : {len(proc)} process, {len(store)} storage, "
           f"{len(health)} health")
     print(f"attempts          : {dict(sorted(counts.items()))} "
           f"(total {total_attempts})")
-    print(f"restarts          : {len(restarts)} event(s), "
+    print(f"restarts          : {len(restarts)} event(s) "
+          f"({svc} service, {reboots} os-reboot), "
           f"worst episode {worst_episode:.0f}s")
+    print(f"doctor days       : {len(day_rows)} day(s) with snapshots, "
+          f"{len(expected_days)} expected")
     print(f"idle closures    : {len(idle_closures)} event(s); "
           f".truncated markers observed: {markers}")
     if failures:
