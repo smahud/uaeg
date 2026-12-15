@@ -102,13 +102,13 @@ APP_BACKUP=""
 CONFIG_BACKUP=""
 # Release this installer belongs to (used for standalone bootstrap, FR-002).
 # Override the source version at runtime with: --version X.Y.Z or UAEG_VERSION=X.Y.Z
-UAEG_RELEASE_VERSION="1.1.1"
+UAEG_RELEASE_VERSION="1.1.2"
 FETCH_VERSION=""
 
 # ----------------------------------------------------------------------
 # Unified-installer state (contract v4)
 # ----------------------------------------------------------------------
-MODE_CMD=""                  # "" (install/upgrade) | start|stop|restart|status |
+MODE_CMD=""                  # "" (install/upgrade) | update | start|stop|restart|status |
                              # check|dry-run|rollback|repair
 PRINT_VERSION_ONLY=0
 FORCE_INPLACE=0              # --repair (and the updater-invoked in-place flow)
@@ -294,6 +294,15 @@ Commands:
   (default)              no existing installation: fresh install.
                          existing installation + bare invocation: safe upgrade
                          to the latest stable release
+  update | upgrade       safe update of an EXISTING installation. From a
+                         full source checkout (git clone with
+                         pyproject.toml): guarded IN-PLACE upgrade from THIS
+                         tree - keys, database, dashboard password, TLS
+                         material and configuration preserved; an OLDER
+                         tree over a NEWER installation is refused (exit 5).
+                         Standalone installer file (no checkout): the
+                         verified release channel - identical to the bare
+                         invocation. No installation: exit 3.
   --check                read-only: installation status + available update
   --dry-run              preview: upgrade plan (or fresh-install plan), no
                          changes
@@ -379,6 +388,14 @@ while [[ $# -gt 0 ]]; do
     --status)           MODE_CMD="status"; shift ;;
     --check)            MODE_CMD="check"; shift ;;
     --dry-run)          MODE_CMD="dry-run"; shift ;;
+    # U-2 (2026-12-16, update-entrypoint fix): the operator-natural
+    # `install.sh update` (bare word) and `install.sh --update` were
+    # rejected with "unknown option" even though updating is the
+    # installer's primary job. Word and flag forms are accepted;
+    # "upgrade" is an exact alias.
+    --update)           MODE_CMD="update"; shift ;;
+    --upgrade)          MODE_CMD="update"; shift ;;
+    update|upgrade)     MODE_CMD="update"; shift ;;
     --rollback)
       MODE_CMD="rollback"
       # optional backup ID (timestamp prefix), forwarded to the updater as
@@ -1080,6 +1097,31 @@ download it once (docs/BOOTSTRAP.md - exceptional recovery)."
 case "$MODE_CMD" in
   start|stop|restart|status)
     cmd_service "$MODE_CMD"
+    ;;
+  update)
+    # U-2 (2026-12-16, update-entrypoint fix): `install.sh update` on an
+    # existing installation. Full source checkout -> guarded in-place
+    # upgrade from THIS tree (the same preflighted, data-preserving flow
+    # as --repair: version-order guard, schema probe, backup, rollback);
+    # standalone installer file -> the verified release channel, exactly
+    # like the bare invocation. Nothing to update -> exit 3 (same code as
+    # --check, docs/UPGRADE_AND_ROLLBACK.md).
+    if [[ $IS_INSTALLED -ne 1 ]]; then
+      say "no existing UAEG installation detected - nothing to update"
+      echo "  fresh install with : sudo bash install.sh --domain <your-domain>"
+      echo "  (or a bare run)   : sudo bash install.sh"
+      exit 3
+    fi
+    if [[ -f "$SCRIPT_DIR/pyproject.toml" ]]; then
+      say "update: existing installation at $DISPATCH_INSTALL_DIR"
+      say "update: upgrading IN PLACE from this source checkout ($SCRIPT_DIR)"
+      say "(data and configuration preserved; older-tree-over-newer-install is refused, exit 5)"
+      say "(verified-channel upgrade instead:  sudo bash install.sh --check, then bare  sudo bash install.sh)"
+      FORCE_INPLACE=1
+    else
+      say "existing installation detected - safe upgrade via the verified release channel"
+      run_bootstrap_mode "upgrade"
+    fi
     ;;
   check)
     if [[ $IS_INSTALLED -eq 1 ]]; then

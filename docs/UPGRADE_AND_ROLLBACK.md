@@ -86,6 +86,7 @@ All commands below are verified against `uaeg --help` / `src/uaeg/cli.py` and
 | `sudo uaeg update --dry-run` | Preview the upgrade plan; changes nothing |
 | `sudo uaeg update` | Verified safe upgrade to the latest stable release (interactive) |
 | `sudo uaeg update --version X.Y.Z --yes` | Pin the target release, non-interactive |
+| `sudo bash install.sh update` | Same safe update, invoked on the installer file — from a **git checkout** it performs the guarded in-place upgrade of the installation from that source tree (see below); standalone installer file: identical to the bare invocation |
 | `uaeg repair --dry-run` | Preview the verified re-install plan |
 | `sudo uaeg repair` | Verified re-install of the CURRENT version (preserves everything) |
 | `uaeg rollback` | **LIST recovery points only** (read-only) |
@@ -94,11 +95,43 @@ All commands below are verified against `uaeg --help` / `src/uaeg/cli.py` and
 | `sudo uaeg service restart` | Init-aware service restart (systemd or OpenRC) |
 
 The same operations exist on the installer file you downloaded once
-(`sudo bash install.sh`, `--check`, `--dry-run`, `--rollback [ID]`, `--repair`,
+(`sudo bash install.sh update`, `--check`, `--dry-run`, `--rollback [ID]`, `--repair`,
 `--start/--stop/--restart/--status`). A **bare** `sudo bash install.sh` on an existing
 installation always selects the verified safe-upgrade path (contract U-16); passing any
 first-install configuration flag (`--port`, `--dashboard-bind`, `--domain`, ...) selects
-the in-place reconfiguration flow instead.
+the in-place reconfiguration flow instead. `update` and `upgrade` are exact aliases
+(word or `--update`/`--upgrade` flag — accepted since the 2026-12-16 update-entrypoint
+fix; older installer files answer `unknown option: update`, see
+[TROUBLESHOOTING.md](./TROUBLESHOOTING.md#14-uaeg-update--invalid-choice-or-installsh-update--unknown-option)).
+
+### Updating from a git checkout (no newer signed release yet)
+
+The verified channel only ever deploys **signed releases** — a freshly merged
+`main` (for example the tree carrying a fix you are waiting for) is not a release
+until the owner tags and signs it. To update an existing installation from a
+full source checkout instead:
+
+```bash
+cd ~/uaeg                     # the git clone (contains pyproject.toml)
+git pull origin main
+sudo bash install.sh update   # guarded in-place upgrade from THIS tree
+```
+
+What `install.sh update` from a checkout does — the same guarded in-place flow
+as `--repair`, deployed from the checkout's tree:
+
+- keys, the database, the dashboard password, the TLS material and the
+  existing configuration are **preserved** (nothing is reset or regenerated);
+- a source tree **older** than the installed application is refused
+  pre-mutation (exit 5 — refresh the checkout first);
+- the staged schema must **accept the existing configuration** (probed before
+  the service is stopped or any file is replaced);
+- the detected custom layout (`--install-dir`/`--data-dir`/`--config-dir`)
+  is honored (a second default-layout copy is refused).
+
+After it completes, `uaeg update` (the CLI command) exists on the installed
+version and answers through the trusted bootstrap — reporting "no update
+available" until the next signed release is published.
 
 ### Restoring ALWAYS names an explicit backup
 
