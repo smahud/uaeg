@@ -22,6 +22,8 @@ F7  RSS measured over the timestamp-defined final 24h window
 from __future__ import annotations
 
 import asyncio
+import builtins
+import io
 import json
 import os
 import shutil
@@ -1201,25 +1203,32 @@ def test_proc_metric_skips_malformed_proc_entries(tmp_path, monkeypatch):
     assert soak_driver.proc_metric(222)["children"] == 1
 
 
-def test_proc_metric_uses_the_actual_page_size(monkeypatch):
+@pytest.mark.parametrize("page", [4096, 65536])
+def test_proc_metric_uses_the_actual_page_size(monkeypatch, page):
     """F6: RSS must convert statm pages with os.sysconf('SC_PAGE_SIZE'),
-    not the hardcoded 4 KiB assumption (16x wrong on 64-KiB hosts)."""
+    not a hardcoded 4-KiB assumption (16x wrong on 64-KiB hosts).
+    Deterministic: the statm SOURCE is faked - a live process's RSS can
+    grow between the reference read and the probe (observed on CI's
+    x86_64 runners: 22 pages read by the test, 52 pages by the probe)."""
     real_sysconf = os.sysconf
 
     def fake_sysconf(name):
         if name == "SC_PAGE_SIZE":
-            return 65536
+            return page
         return real_sysconf(name)
 
     monkeypatch.setattr(soak_driver.os, "sysconf", fake_sysconf)
-    sleeper = subprocess.Popen(["sleep", "30"])
-    try:
-        pages = int(Path(f"/proc/{sleeper.pid}/statm").read_text().split()[1])
-        got = soak_driver.proc_metric(sleeper.pid)
-        assert got["rss_kb"] == pages * 65536 // 1024
-    finally:
-        sleeper.terminate()
-        sleeper.wait()
+
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if str(path) == "/proc/424242/statm":
+            return io.StringIO("512 22 10 4 0 6 0\n")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    got = soak_driver.proc_metric(424242)
+    assert got["rss_kb"] == 22 * page // 1024
 
 
 def test_identity_changed_semantics():

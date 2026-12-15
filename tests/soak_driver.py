@@ -1032,11 +1032,12 @@ async def run_driver(args) -> int:
           flush=True)
 
     pid = server_pid()
-    last_metric = 0.0
-    last_health = 0.0
-    last_mcp = 0.0
-    last_job = 0.0
-    last_pty = 0.0
+    # Fire EVERY workload branch on the first loop pass regardless of host
+    # uptime. Seeding the markers with 0.0 made `now - last_X >= period`
+    # false on freshly booted hosts (monotonic clock below the job period
+    # of 432 s / pty period of 2160 s, e.g. CI runners, a VPS right after
+    # a reboot), silently skipping the first job/pty/metric samples.
+    last_metric = last_health = last_mcp = last_job = last_pty = float("-inf")
     last_doctor_day = -1
 
     # Workload periods from plan §2 (per-day rates -> seconds).
