@@ -1,0 +1,42 @@
+==============================================================
+ VPS SCENARIO PROOF — 2026-12-16 comm/locale incident (R1)
+ buggy source: 6e39ee6 Merge pull request #7 from smahud/fix/update-entrypoints (v1.1.2 = operator checkout)
+ fixed source: 73731b6 fix(installer): make the stale-file prune locale-collation-proof (R1)
+ base: /tmp/uaeg-vps-proof.FwdE8y
+==============================================================
+
+[20:44:22] P1: fresh install — v1.0.0 baseline (what the VPS runs today)
+  PASS P1 install rc=0
+  PASS P1 installed version 1.0.0
+  PASS P1 DB ok, 2 agent keys: k-5226e1bab81d:active;k-...
+
+[20:44:31] PA: ./install.sh update from the v1.1.2 checkout under id_ID.UTF-8 (emulated) — MUST FAIL EXACTLY LIKE THE VPS
+  PASS PA update rc=1 (non-zero — the script aborted, like on the VPS)
+  PASS PA transcript line present: comm: berkas 1 ada dalam keadaan tidak terurut
+  PASS PA transcript line present: comm: berkas 2 ada dalam keadaan tidak terurut
+  PASS PA transcript line present: comm: input is not in sorted order
+  PASS PA transcript line present: installation failed - rolling back to the previous working state
+  PASS PA transcript line present: restored previous application files
+  PASS PA failed at the deploy step (after 'installing application to')
+  PASS PA after rollback: uaeg version -> 1.0.0 (EXACTLY the operator's session)
+  PASS PA keys unchanged (zero data loss)
+  PASS PA DB ok
+  PASS PA no leftover upgrade backup in place
+
+[20:44:32] PB: the SAME v1.1.2 update under the C locale — the immediate workaround (sudo LC_ALL=C ./install.sh update)
+  PASS PB rc=0 — pinning the locale unblocks the upgrade TODAY
+  PASS PB version 1.1.2 (workaround deploys the buggy tree)
+  PASS PB keys preserved
+
+[20:44:34] PC: ./install.sh update from the FIXED v1.1.3 checkout under the SAME hostile locale — MUST SUCCEED
+  PASS PC rc=0 — the fixed installer succeeds under the SAME locale that killed v1.1.2
+  PASS PC uaeg version -> 1.1.3
+  PASS PC keys identical (zero data loss)
+  PASS PC DB integrity ok
+  PASS PC operator config preserved (dashboard.port=3954)
+  PASS PC zero comm diagnostics in the log
+
+==============================================================
+ VPS SCENARIO PROOF: ALL 23 CHECKS PASSED
+ PA reproduced the operator transcript exactly; PC proves the fix.
+==============================================================

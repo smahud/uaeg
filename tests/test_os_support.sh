@@ -13,6 +13,8 @@
 #     directories (UAEG_SYSTEMD_UNIT_DIR / UAEG_OPENRC_INIT_DIR)
 #   - the S1 fix: ORIGINAL_ARGS is captured and used by every re-exec site
 #   - python interpreter selection (>= 3.11) when python3 is available
+#   - the R1 fix (2026-12-16): locale-collation-proof stale-file prune -
+#     the set difference must not depend on `comm`'s locale collation
 #
 # Runs on the host (any Linux with bash) and inside alpine/rockylinux CI
 # containers (python-dependent tests skip when python3 is absent).
@@ -283,6 +285,178 @@ for script in install.sh updater.sh upgrade.sh uninstall.sh; do
     no "$script has a syntax error"
   fi
 done
+
+# ----------------------------------------------------------------------
+t "R1 (2026-12-16): stale-file prune is locale-collation-proof"
+# ----------------------------------------------------------------------
+# Live incident (Debian 13, operator locale id_ID.UTF-8): the prune used
+# `comm -13` on lists byte-ordered with `LC_ALL=C sort`. comm compares
+# lines with the COLLATING SEQUENCE OF ITS OWN LOCALE (strcoll) - for every
+# non-C UTF-8 locale that order DISAGREES with byte order for mixed-case
+# paths ("./README.md" vs "./docs/"), so comm diagnosed "file 1/2 is not
+# in sorted order" + "input is not in sorted order", exited 1, and
+# `set -e -o pipefail` escalated into "installation failed - rolling back"
+# on a perfectly healthy host. The fix: awk set difference (no sorted-input
+# requirement, no collation), LC_ALL=C-pinned comm only as the awk-less
+# fallback, plus a fail-closed empty-keep guard.
+
+# R1.a static: the prune block extracted from install.sh uses awk and has
+# no unpinned comm/sort left.
+sed -n '/^# stale = present in the installation/,/^rm -rf "\$LIST_DIR"$/p' \
+  "$REPO/install.sh" > "$WORK/prune-block.sh"
+[[ -s "$WORK/prune-block.sh" ]] \
+  && ok "extracted the R1 prune block from install.sh" \
+  || no "R1 prune block not found in install.sh"
+assert_in "$WORK/prune-block.sh" 'awk' \
+  "R1 prune computes the set difference with awk (no collation)"
+assert_in "$WORK/prune-block.sh" 'LC_ALL=C comm -13' \
+  "R1 prune comm fallback is LC_ALL=C-pinned"
+assert_in "$WORK/prune-block.sh" 'if [[ ! -s "$LIST_DIR/keep" ]]' \
+  "R1 prune refuses an empty keep list (fail-closed)"
+if grep -vE '^[[:space:]]*#' "$WORK/prune-block.sh" \
+     | grep -qE '(^|[|;[:space:]])comm ' \
+     && grep -vE '^[[:space:]]*#' "$WORK/prune-block.sh" \
+       | grep -E '(^|[|;[:space:]])comm ' | grep -qv 'LC_ALL=C'; then
+  no "R1 prune still invokes comm without LC_ALL=C"
+else
+  ok "R1 prune has no unpinned comm invocation"
+fi
+
+# R1.b static: NO collation-sensitive set-op may run unpinned in ANY shell
+# entrypoint (a non-C locale must never re-enter through another script).
+for script in install.sh updater.sh upgrade.sh uninstall.sh; do
+  unpinned="$(grep -vE '^[[:space:]]*#' "$REPO/$script" \
+    | grep -E '\b(comm|join|uniq) [- ]|\| sort |\| sort$|\| sort -' \
+    | grep -v 'LC_ALL=C' || true)"
+  if [[ -z "$unpinned" ]]; then
+    ok "$script: every comm/sort/join/uniq site is LC_ALL=C-pinned"
+  else
+    no "$script has unpinned collation-sensitive commands:"$'\n'"$unpinned"
+  fi
+done
+
+# R1.c functional: hostile-`comm` reproduction. A comm shim that behaves
+# exactly like the real one under a linguistic UTF-8 collation (diagnostic
+# + exit 1 on byte-sorted lists) must kill the OLD one-liner (negative
+# control proving the incident class is detectable) but NOT the shipped
+# R1 block (which never calls comm when awk exists).
+mkdir -p "$WORK/hostile-bin"
+cat > "$WORK/hostile-bin/comm" <<'HOSTILE_COMM'
+#!/bin/sh
+# Simulates comm under a linguistic-collation locale (id_ID.UTF-8 class):
+# byte-ordered lists violate the locale collating sequence -> refuse.
+echo "comm: file 1 is not in sorted order" >&2
+echo "comm: file 2 is not in sorted order" >&2
+echo "comm: input is not in sorted order" >&2
+exit 1
+HOSTILE_COMM
+chmod +x "$WORK/hostile-bin/comm"
+mkdir -p "$WORK/lists"
+printf '%s\n' './README.md' './docs/INSTALL.md' './src/app.py' \
+  | LC_ALL=C sort > "$WORK/lists/keep"
+printf '%s\n' './README.md' './docs/INSTALL.md' './src/app.py' \
+  './src/legacy.py' './report/old.txt' \
+  | LC_ALL=C sort > "$WORK/lists/have"
+
+# negative control: the PRE-fix pipeline (bare comm -13 | while) dies under
+# the hostile comm exactly like the live incident (exit 1 -> rollback).
+if PATH="$WORK/hostile-bin:$PATH" bash -c '
+    set -euo pipefail
+    comm -13 "$1/keep" "$1/have" | while IFS= read -r stale; do :; done
+  ' _ "$WORK/lists" 2>"$WORK/old-comm.err"; then
+  no "negative control: old comm pipeline must fail under hostile comm"
+else
+  grep -q "not in sorted order" "$WORK/old-comm.err" \
+    && ok "negative control: old comm pipeline dies exactly like the incident" \
+    || no "negative control failed for the wrong reason: $(cat "$WORK/old-comm.err")"
+fi
+
+# the shipped R1 block survives the SAME hostile comm (awk path chosen;
+# comm is never invoked) and prunes exactly the stale files.
+if command -v awk >/dev/null 2>&1; then
+  rm -rf "$WORK/r1-install"
+  mkdir -p "$WORK/r1-install/src" "$WORK/r1-install/report"
+  for f in './README.md:README.md' './docs/INSTALL.md:docs/INSTALL.md' \
+           './src/app.py:src/app.py' './src/legacy.py:src/legacy.py' \
+           './report/old.txt:report/old.txt'; do
+    mkdir -p "$WORK/r1-install/$(dirname "${f%%: *}")"
+    : > "$WORK/r1-install/${f#*:}"
+  done
+  rc=0
+  PATH="$WORK/hostile-bin:$PATH" bash -c '
+    set -euo pipefail
+    say()  { printf "==> %s\n" "$*"; }
+    die()  { printf "ERROR: %s\n" "$1" >&2; exit 9; }
+    LIST_DIR="$1"; INSTALL_DIR="$2"; SCRIPT_DIR="$3"
+    . "$4"
+  ' _ "$WORK/lists" "$WORK/r1-install" "$WORK" "$WORK/prune-block.sh" \
+    || rc=$?
+  if [[ $rc -eq 0 \
+        && ! -e "$WORK/r1-install/src/legacy.py" \
+        && ! -e "$WORK/r1-install/report/old.txt" \
+        && -f "$WORK/r1-install/README.md" \
+        && -f "$WORK/r1-install/src/app.py" ]]; then
+    ok "R1 prune: stale files removed, kept files intact, hostile comm ignored"
+  else
+    no "R1 prune failed (rc=$rc) or pruned the wrong set"
+  fi
+else
+  echo "  SKIP: awk not present (awk-path covered by the fallback below)"
+fi
+
+# R1.d functional: the awk-LESS fallback (PATH with sort/comm/rm only)
+# still computes the correct difference - LC_ALL=C comm is byte-safe.
+# (fresh list files: the R1.c run consumed the previous ones - the block
+# deletes LIST_DIR on success by design.)
+mkdir -p "$WORK/lists"
+printf '%s\n' './README.md' './docs/INSTALL.md' './src/app.py' \
+  | LC_ALL=C sort > "$WORK/lists/keep"
+printf '%s\n' './README.md' './docs/INSTALL.md' './src/app.py' \
+  './src/legacy.py' './report/old.txt' \
+  | LC_ALL=C sort > "$WORK/lists/have"
+mkdir -p "$WORK/noawk-bin"
+for tool in bash sort comm rm; do
+  ln -sf "$(command -v "$tool")" "$WORK/noawk-bin/$tool"
+done
+rm -rf "$WORK/r1b-install"
+mkdir -p "$WORK/r1b-install/src" "$WORK/r1b-install/report"
+for f in README.md docs/INSTALL.md src/app.py src/legacy.py report/old.txt; do
+  mkdir -p "$WORK/r1b-install/$(dirname "$f")"
+  : > "$WORK/r1b-install/$f"
+done
+rc=0
+PATH="$WORK/noawk-bin" bash -c '
+  set -euo pipefail
+  say()  { printf "==> %s\n" "$*"; }
+  die()  { printf "ERROR: %s\n" "$1" >&2; exit 9; }
+  LIST_DIR="$1"; INSTALL_DIR="$2"; SCRIPT_DIR="$3"
+  . "$4"
+' _ "$WORK/lists" "$WORK/r1b-install" "$WORK" "$WORK/prune-block.sh" || rc=$?
+if [[ $rc -eq 0 \
+      && ! -e "$WORK/r1b-install/src/legacy.py" \
+      && ! -e "$WORK/r1b-install/report/old.txt" \
+      && -f "$WORK/r1b-install/README.md" ]]; then
+  ok "R1 fallback (no awk): LC_ALL=C comm prunes exactly the stale files"
+else
+  no "R1 fallback path failed (rc=$rc)"
+fi
+
+# R1.e: empty keep list must FAIL CLOSED instead of pruning everything.
+mkdir -p "$WORK/lists-empty-keep"
+: > "$WORK/lists-empty-keep/keep"
+printf '%s\n' './README.md' > "$WORK/lists-empty-keep/have"
+rc=0
+bash -c '
+  set -euo pipefail
+  say()  { printf "==> %s\n" "$*"; }
+  die()  { printf "ERROR: %s\n" "$1" >&2; exit 9; }
+  LIST_DIR="$1"; INSTALL_DIR="$2"; SCRIPT_DIR="$3"
+  . "$4"
+' _ "$WORK/lists-empty-keep" "$WORK/r1b-install" "$WORK" "$WORK/prune-block.sh" \
+  || rc=$?
+[[ $rc -eq 9 ]] \
+  && ok "R1 empty-keep guard: refuses to prune (fail-closed, die exit 9)" \
+  || no "R1 empty keep list must fail closed (rc=$rc, want 9)"
 
 # ----------------------------------------------------------------------
 echo

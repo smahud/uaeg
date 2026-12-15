@@ -1,0 +1,27 @@
+==> E1: comm uses the locale collating sequence (strcoll), not memcmp
+                 U memcmp@GLIBC_2.2.5
+                 U strcoll@GLIBC_2.2.5
+   (strcoll present => line comparison follows LC_ALL/LANG collation;
+    LC_ALL=C sort orders by BYTES -> the two orders diverge in UTF-8 locales)
+==> E2: comm exits 1 with the 'not in sorted order' diagnostic class
+   rc=1
+   comm: file 2 is not in sorted order
+   comm: input is not in sorted order
+   => comm exit code 1 (would kill the old prune under set -e -o pipefail)
+==> E3: the OLD prune one-liner aborts under set -euo pipefail when comm refuses
+   old pipeline rc=1 (non-zero) - script aborted, trap rollback fires:
+   WARNING: installation failed - rolling back to the previous working state
+   ==> restored previous application files
+   comm: berkas 1 ada dalam keadaan tidak terurut
+   comm: berkas 2 ada dalam keadaan tidak terurut
+   comm: input is not in sorted order
+==> E4: byte order vs linguistic collation disagree (uppercase before lowercase)
+   bytewise     : './README.md' < './docs/INSTALL.md'  (R=0x52 < d=0x64)
+   collated     : './docs/INSTALL.md' < './README.md'  (case is a secondary key in every non-C UTF-8 locale)
+   => LC_ALL=C-sorted lists are NOT sorted for a collating comm;
+      comm diagnoses both files as unsorted and exits 1
+==> E5: the v1.1.3 fix (extracted from install.sh) - hostile comm ignored
+   rc=0; stale removed (src/legacy.py); kept files intact (README.md,
+   => awk set difference needs NO sorted input and NO collation: no
+      operator locale can break the prune again
+==> done
