@@ -2,12 +2,13 @@
 
 Regression tests for the seven defects (F1-F7) identified by the
 independent follow-up audit of PR #3, on top of the original six
-closure defects (S1-S6). Every test exercises the REAL driver code:
-real TLS handshakes against real local TLS servers, real SQLite
-databases created by the real Store schema, real /proc parsing, real
-transport failures, and the real evaluator over recorded evidence
-files. tests/test_e2e_soak_driver.py covers the same paths against a
-real UAEG server over the real MCP protocol.
+closure defects (S1-S6), and for the seven residual findings (A1-A7)
+of the 2026-12-15 final production-readiness audit. Every test exercises
+the REAL driver code: real TLS handshakes against real local TLS
+servers, real SQLite databases created by the real Store schema, real
+/proc parsing, real transport failures, and the real evaluator over
+recorded evidence files. tests/test_e2e_soak_driver.py covers the same
+paths against a real UAEG server over the real MCP protocol.
 
 F1  soak clock starts only after successful preflight
 F2  authenticated MCP workload is mandatory (no health-only soaks)
@@ -17,6 +18,20 @@ F4  server restarts between health probes are detected (identity)
 F5  reconciliation fails closed (unknown is never zero; PID-reuse proof)
 F6  /proc stat parsing: PPID index, page size, robustness
 F7  RSS measured over the timestamp-defined final 24h window
+
+A1  explained downtime is merged (no double counting) and every gap is
+    judged by its UNEXPLAINED residual
+A2  restart classification is identity-based; outages are preserved as
+    separate events, never counted as restarts
+A3  incomplete process identity is UNKNOWN, never fabricated zeros;
+    empty-to-valid transitions are never restarts
+A4  idle PTY closure evidence covers the full tracked population and
+    the persisted registry
+A5  doctor snapshots are validated against the real uaeg.doctor/v1
+    contract (an empty JSON object is not evidence)
+A6  storage samples must carry the mandatory metrics (None != 0)
+A7  job reconciliation: missing stamps / unreadable /proc are UNKNOWN,
+    never 'dead'
 """
 
 from __future__ import annotations
@@ -106,6 +121,32 @@ def _ticks(start: float, end: float, step: float) -> list[float]:
     (never accumulated) so boundary comparisons stay exact."""
     return [start + k * step
             for k in range(int((end - start) / step) + 1)]
+
+
+def _doctor_doc(generated: float | None = None) -> str:
+    """A realistic `uaeg doctor --json` document exactly per the
+    production uaeg.doctor/v1 contract (src/uaeg/cli.py cmd_doctor):
+    schema, schema_version, checks[] with PASS|FAIL, notes[], summary,
+    exit_code. Used for daily-snapshot evidence in fixtures (A5)."""
+    names = ("config", "data dir", "database", "service (systemd)",
+             "MCP listener", "dashboard listener", "health endpoint",
+             "TLS certificate", "execution user", "dashboard auth",
+             "exec shell", "disk space")
+    doc = {
+        "schema": "uaeg.doctor",
+        "schema_version": 1,
+        "version": "1.1.0",
+        "generated_utc": zts(generated if generated is not None
+                             else time.time()),
+        "host": "soak-staging",
+        "checks": [{"name": n, "status": "PASS", "detail": "ok"}
+                   for n in names],
+        "notes": ["self-signed: hosted MCP clients will NOT trust this "
+                  "certificate"],
+        "summary": {"pass": len(names), "fail": 0, "warnings": 1},
+        "exit_code": 0,
+    }
+    return json.dumps(doc, indent=2)
 
 
 class FakeSession:
@@ -1236,9 +1277,15 @@ def test_identity_changed_semantics():
     assert soak_driver.identity_changed([1, 10, "b"], [1, 11, "b"])  # start
     assert soak_driver.identity_changed([1, 10, "b"], [1, 10, "c"])  # boot
     assert not soak_driver.identity_changed([1, 10, "b"], [1, 10, "b"])
-    # legacy 2-field state (pre-boot-id) still compares pid+start only
+    # A3: an incomplete identity on either side is inconclusive - a
+    # legacy 2-field state (no boot id), a fabricated zero start time or
+    # an empty boot id can never PROVE a restart, including an
+    # empty-to-valid identity transition.
     assert not soak_driver.identity_changed([1, 10], [1, 10])
-    assert soak_driver.identity_changed([1, 10], [1, 11])
+    assert not soak_driver.identity_changed([1, 10], [1, 11])
+    assert not soak_driver.identity_changed([1, 0, "b"], [1, 11, "b"])
+    assert not soak_driver.identity_changed([1, 10, ""], [1, 10, "b"])
+    assert not soak_driver.identity_changed([1, 10, "b"], [1, 0, "b"])
 
 
 # ----------------------------------------------------------------------
@@ -1355,7 +1402,9 @@ def test_job_storage_over_cap_fails(tmp_path, capsys):
     counts = {"health": 5000, "mcp": 100, "job": 10, "pty": 5, "pty_long": 5}
     store_rows = [
         {"ts": ts_minutes_ago(m), "db_bytes": 1_000_000,
-         "jobs_bytes": 5_000_000_000, "jobs_truncated_markers": 2}
+         "jobs_bytes": 5_000_000_000, "jobs_truncated_markers": 2,
+         "audit_rows": 1000, "active_jobs": 0, "open_sessions": 5,
+         "disk_free_kb": 999999}
         for m in range(10, 0, -1)]
     args = _budget_fixture(tmp_path, health_rows=GOOD_HEALTH, error_rows=[],
                            counts=counts, store=store_rows,
@@ -1370,7 +1419,9 @@ def test_truncated_markers_are_evidence_not_failure(tmp_path, capsys):
     counts = {"health": 5000, "mcp": 100, "job": 10, "pty": 5, "pty_long": 5}
     store_rows = [
         {"ts": ts_minutes_ago(m), "db_bytes": 1_000_000,
-         "jobs_bytes": 1_000_000, "jobs_truncated_markers": 3}
+         "jobs_bytes": 1_000_000, "jobs_truncated_markers": 3,
+         "audit_rows": 1000, "active_jobs": 0, "open_sessions": 5,
+         "disk_free_kb": 999999}
         for m in range(10, 0, -1)]
     args = _budget_fixture(tmp_path, health_rows=GOOD_HEALTH, error_rows=[],
                            counts=counts, store=store_rows)
@@ -1535,7 +1586,8 @@ def _complete_fixture(tmp_path, duration_days=1.0, *, health_skip=None,
                             ).timestamp()
         t = max(start + 60, midnight + 60)
         if t < end:
-            day_rows.append({"ts": zts(t), "rc": 0, "doctor": "{}"})
+            day_rows.append({"ts": zts(t), "rc": 0,
+                             "doctor": _doctor_doc(t)})
         d += timedelta(days=1)
     mid = start + duration_days * 43200
     restarts = [
@@ -1551,9 +1603,11 @@ def _complete_fixture(tmp_path, duration_days=1.0, *, health_skip=None,
          "status": "ok", "running_jobs_at_check": 1},
     ]
     opened = start + 3600
-    sessions = [{"ts": zts(mid), "sid": "idle-1", "kind": "idle",
-                 "opened_epoch": opened, "opened_utc": zts(opened),
-                 "closed_at": iso(opened + 24 * 3600), "detected": "closed"}]
+    sessions = [
+        {"ts": zts(mid), "sid": f"idle-{i}", "kind": "idle",
+         "opened_epoch": opened, "opened_utc": zts(opened),
+         "closed_at": iso(opened + 24 * 3600), "detected": "closed"}
+        for i in (1, 2)]  # the full plan §2 idle population (A4)
     counts = {
         "health": int(8640 * duration_days) + 10,
         "mcp": int(6000 * duration_days) + 5,
@@ -1948,7 +2002,8 @@ def test_evaluator_pass_on_complete_evidence(tmp_path, capsys):
                  "jobs_bytes": 1_000_000, "jobs_truncated_markers": 0,
                  "disk_free_kb": 999999, "audit_rows": 1000,
                  "active_jobs": 0, "open_sessions": 5}) + "\n")
-    # daily doctor snapshots for every covered UTC day
+    # daily doctor snapshots for every covered UTC day - REAL
+    # uaeg.doctor/v1 documents (A5: an empty JSON object is not evidence)
     day_rows = []
     d = datetime.fromtimestamp(start, timezone.utc).date()
     while d <= datetime.fromtimestamp(end, timezone.utc).date():
@@ -1956,7 +2011,7 @@ def test_evaluator_pass_on_complete_evidence(tmp_path, capsys):
                             ).timestamp()
         t = max(start + 60, midnight + 60)
         if t < end:
-            day_rows.append({"ts": zts(t), "rc": 0, "doctor": "{}"})
+            day_rows.append({"ts": zts(t), "rc": 0, "doctor": _doctor_doc(t)})
         d += timedelta(days=1)
     wjsonl(mdir / "days.jsonl", day_rows)
     # daily service restarts (one per FULL UTC day) + the day-7 reboot
@@ -2003,3 +2058,496 @@ def test_evaluator_pass_on_complete_evidence(tmp_path, capsys):
     capsys.readouterr()  # drain
     assert evaluate(args) == 0, capsys.readouterr().out
     assert "RESULT: PASS" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------------
+# Residual audit findings A1-A7 (final production-readiness closure,
+# 2026-12-15): every confirmed defect gets a discriminating regression
+# test - the test FAILS on the pre-fix code, PASSES after the fix.
+# ----------------------------------------------------------------------
+# A1: explained-downtime accounting
+# ----------------------------------------------------------------------
+def test_a1_merge_intervals_unions_overlaps_and_adjacency():
+    """A1: overlapping or ADJACENT explained intervals collapse into one
+    union interval before coverage arithmetic - the same second of
+    downtime is never counted twice."""
+    merge = soak_driver._merge_intervals
+    assert merge([(0.0, 100.0), (50.0, 150.0)]) == [(0.0, 150.0)]
+    assert merge([(0.0, 100.0), (100.0, 200.0)]) == [(0.0, 200.0)]
+    assert merge([(0.0, 50.0), (100.0, 150.0)]) == \
+        [(0.0, 50.0), (100.0, 150.0)]
+    assert merge([(20.0, 80.0), (0.0, 40.0), (10.0, 60.0)]) == [(0.0, 80.0)]
+    assert merge([(200.0, 100.0), (0.0, 50.0)]) == [(0.0, 50.0)]  # reversed
+
+
+def test_a1_gap_with_small_restart_window_is_not_fully_explained(
+        tmp_path, capsys):
+    """A1: a 60-minute monitoring gap containing only 30 s of recorded
+    restart time is NOT fully explained - the unexplained residual
+    (~59.5 min) must fail the gap criterion. The old any-overlap logic
+    excused the entire gap whenever any restart window touched it."""
+    start = time.time() - 0.5 * 86400 - 600
+    hole = (start + 3600, start + 3600 + 3600)
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=0.5,
+                                      health_skip=hole)
+    mid_hole = hole[0] + 1800
+    restarts = [{
+        "ts": zts(mid_hole), "detected": "health-episode-recovery",
+        "type": "service-restart", "gap_start": mid_hole,
+        "recovered_at": mid_hole + 30, "down_s": 30.0,
+        "stale_running_jobs": 0, "stale_open_sessions": 0,
+        "status": "ok", "running_jobs_at_check": 1}]
+    wjsonl(mdir / "restarts.jsonl", restarts)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "unexplained health metric gap" in out, (
+        "a 60-min gap with 30 s of explained restart time must fail - "
+        "the residual is unexplained downtime")
+
+
+def test_a1_overlapping_interruptions_covering_a_gap_are_accepted(
+        tmp_path, capsys):
+    """A1 positive control: the same interruption recorded twice (fully
+    overlapping) still legitimately excuses the covered gap - merging
+    does not break legitimate explanation."""
+    start = time.time() - 0.5 * 86400 - 600
+    hole = (start + 3600, start + 3600 + 7200)
+    args, _, state_path = _complete_fixture(tmp_path, duration_days=0.5,
+                                             health_skip=hole)
+    st = json.loads(state_path.read_text())
+    st["interruptions"] = [
+        {"ended_utc": zts(hole[1]), "gap_seconds": hole[1] - hole[0]},
+        {"ended_utc": zts(hole[1]), "gap_seconds": hole[1] - hole[0]},
+    ]
+    state_path.write_text(json.dumps(st))
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "unexplained" not in out
+
+
+def test_a1_overlapping_explained_downtime_is_not_double_counted(
+        tmp_path, capsys):
+    """A1: two overlapping recorded interruptions covering the SAME
+    30-minute window excuse 30 minutes of monitoring, never 60. The
+    storage series below (265 samples) is INSUFFICIENT for the
+    union-adjusted floor (268 required) but SUFFICIENT for the
+    double-counted floor (263) the old sum-of-overlaps arithmetic
+    produced."""
+    args, mdir, state_path = _complete_fixture(tmp_path, duration_days=1.0)
+    st = json.loads(state_path.read_text())
+    start = st["start_epoch"]
+    hole0 = start + 86400 / 3
+    st["interruptions"] = [
+        {"ended_utc": zts(hole0 + 1800), "gap_seconds": 1800.0},
+        {"ended_utc": zts(hole0 + 1800), "gap_seconds": 1800.0},
+    ]
+    state_path.write_text(json.dumps(st))
+    rows = [json.loads(l)
+            for l in (mdir / "storage.jsonl").read_text().splitlines()]
+    thinned = [r for k, r in enumerate(rows) if k % 12 != 11]
+    assert len(thinned) == 265  # scattered removals, no hole > 2 intervals
+    wjsonl(mdir / "storage.jsonl", thinned)
+    evaluate(args)
+    out = capsys.readouterr().out
+    # the union-adjusted floor is 268 (the double-counted old floor was
+    # 263) - the thinned series must miss it
+    assert "storage metric coverage:" in out
+    assert "268 required" in out
+    assert "263 required" not in out
+
+
+# ----------------------------------------------------------------------
+# A2: restart classification is identity-based
+# ----------------------------------------------------------------------
+def test_a2_outage_with_unchanged_identity_is_not_a_restart(
+        tmp_path, monkeypatch):
+    """A2: a temporary health-check outage with the server identity
+    UNCHANGED (same pid, start time, boot id - a network/health-check
+    failure) is an OUTAGE: preserved as a separate event, never counted
+    as a service restart."""
+    state, tr = _tracker(tmp_path, prev=[10, 1000, "boot-1"])
+    monkeypatch.setattr(soak_driver, "server_identity",
+                        lambda: (10, 1000, "boot-1"))
+    t0 = time.time()
+    assert tr.observe_health(True, t0) is None
+    assert tr.observe_health(False, t0 + 10) is None   # episode opens
+    rec = tr.observe_health(True, t0 + 40)              # recovery
+    assert rec is not None
+    assert rec["detected"] == "health-episode-recovery"
+    assert rec["type"] == "outage"
+    assert rec["confirmed"] is False
+    assert rec["server_before"] == rec["server_after"] == [10, 1000, "boot-1"]
+
+
+def test_a2_missing_identity_at_recovery_is_not_a_confirmed_restart(
+        tmp_path, monkeypatch):
+    """A2: identity evidence unavailable at recovery - the event is
+    UNKNOWN, never a confirmed restart."""
+    state, tr = _tracker(tmp_path, prev=[10, 1000, "boot-1"])
+    ids = iter([(10, 1000, "boot-1"), None, None])
+    monkeypatch.setattr(soak_driver, "server_identity", lambda: next(ids))
+    t0 = time.time()
+    assert tr.observe_health(True, t0) is None
+    assert tr.observe_health(False, t0 + 10) is None
+    rec = tr.observe_health(True, t0 + 40)
+    assert rec is not None
+    assert rec["type"] == "unknown"
+    assert rec["confirmed"] is False
+
+
+def test_a2_genuine_restarts_are_confirmed_from_identity():
+    """A2: a genuine process identity change still classifies as a
+    confirmed restart / OS reboot."""
+    evt_pid = soak_driver.build_restart_event(
+        "x", 0.0, 10.0, Path("/nonexistent"),
+        prev_identity=[10, 1000, "boot-1"], new_identity=[11, 2000, "boot-1"])
+    evt_boot = soak_driver.build_restart_event(
+        "x", 0.0, 10.0, Path("/nonexistent"),
+        prev_identity=[10, 1000, "boot-1"], new_identity=[11, 2000, "boot-2"])
+    assert (evt_pid["type"], evt_pid["confirmed"]) == \
+        ("service-restart", True)
+    assert (evt_boot["type"], evt_boot["confirmed"]) == ("os-reboot", True)
+
+
+def test_a2_outage_events_do_not_satisfy_restart_requirements(
+        tmp_path, capsys):
+    """A2: outage events never satisfy the plan §2 daily service-restart
+    requirement and never count as restart tests exercising active jobs -
+    health recovery alone is not restart evidence."""
+    start = time.time() - 3.5 * 86400  # mid-day start -> full UTC days
+    mdir = tmp_path / "metrics"
+    mdir.mkdir()
+    restarts = [
+        {"ts": zts(start + (i + 1) * 86400),
+         "detected": "health-episode-recovery", "type": "outage",
+         "confirmed": False,
+         "gap_start": start + (i + 1) * 86400 - 30,
+         "recovered_at": start + (i + 1) * 86400,
+         "stale_running_jobs": 0, "stale_open_sessions": 0,
+         "status": "ok", "running_jobs_at_check": 2}
+        for i in range(3)]
+    wjsonl(mdir / "restarts.jsonl", restarts)
+    write_state(tmp_path / "state.json", {
+        "start_epoch": start,
+        "counts": {"health": 100, "mcp": 100, "job": 10, "pty": 5,
+                   "pty_long": 5}, "interruptions": []})
+    args = ns(metrics_dir=str(mdir), state_file=str(tmp_path / "state.json"),
+              duration_days=3.0)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "no service-restart evidence for" in out
+    assert "exercised active jobs during only 0 restart(s)" in out
+
+
+# ----------------------------------------------------------------------
+# A3: incomplete process identity is UNKNOWN, never fabricated
+# ----------------------------------------------------------------------
+def test_a3_server_identity_missing_start_time_is_unknown(monkeypatch):
+    """A3: a pid whose process start time cannot be read must not be
+    turned into a fabricated zero start time - the identity is UNKNOWN."""
+    monkeypatch.setattr(soak_driver, "server_pid", lambda: 4242)
+    monkeypatch.setattr(soak_driver, "_proc_start_time", lambda pid: None)
+    assert soak_driver.server_identity() is None
+
+
+def test_a3_server_identity_missing_boot_id_is_unknown(monkeypatch):
+    """A3: a missing boot id is not evidence of anything (least of all an
+    OS reboot) - the identity is UNKNOWN, never (pid, start, '')."""
+    monkeypatch.setattr(soak_driver, "server_pid", lambda: 4242)
+    monkeypatch.setattr(soak_driver, "_proc_start_time", lambda pid: 12345)
+    monkeypatch.setattr(soak_driver, "_boot_id", lambda: "")
+    assert soak_driver.server_identity() is None
+
+
+def test_a3_identity_components_are_validated():
+    """A3: a zero start time / zero pid / empty boot id are fabricated
+    placeholders, not valid identity components."""
+    assert soak_driver._identity_complete([4242, 12345, "boot-1"])
+    assert not soak_driver._identity_complete([4242, 0, "boot-1"])
+    assert not soak_driver._identity_complete([4242, 12345, ""])
+    assert not soak_driver._identity_complete([4242, 12345])
+    assert not soak_driver._identity_complete([0, 12345, "boot-1"])
+
+
+def test_a3_identity_transition_empty_to_valid_is_not_a_restart(
+        tmp_path, monkeypatch):
+    """A3: a persisted incomplete identity (fabricated zero start, empty
+    boot) followed by a newly available COMPLETE identity is evidence of
+    NOTHING: no restart event, and the usable identity replaces the
+    unusable one silently."""
+    state, tr = _tracker(tmp_path, prev=[900, 0, ""])
+    monkeypatch.setattr(soak_driver, "server_identity",
+                        lambda: (900, 4242, "boot-1"))
+    assert tr.observe_health(True, time.time()) is None
+    assert _events(tmp_path) == []
+    assert state.data["server"] == [900, 4242, "boot-1"]
+
+
+# ----------------------------------------------------------------------
+# A4: complete idle PTY closure evidence
+# ----------------------------------------------------------------------
+def test_a4_two_idle_sessions_only_one_closed_fails(tmp_path, capsys):
+    """A4: the tracked idle population is TWO sessions (plan §2); closure
+    evidence for only one of them is incomplete evidence: the second,
+    30 h old and still in the registry, was never swept."""
+    opened = time.time() - 30 * 3600
+    sessions = [{"ts": ts_minutes_ago(1), "sid": "idle-1", "kind": "idle",
+                 "opened_epoch": opened, "opened_utc": ts_minutes_ago(1790),
+                 "closed_at": iso(opened + 24 * 3600), "detected": "closed"}]
+    args = _sweep_fixture(tmp_path, sessions)
+    st_path = Path(args.state_file)
+    st = json.loads(st_path.read_text())
+    # idle-2 opened 30 h before the WINDOW END (long past its 25 h sweep
+    # budget) and never closed - incomplete population evidence
+    window_end = st["start_epoch"] + 14 * 86400
+    unswept_opened = window_end - 30 * 3600
+    st["long_shells"] = [{"sid": "idle-2", "kind": "idle",
+                           "opened_epoch": unswept_opened,
+                           "opened_utc": zts(unswept_opened)}]
+    st_path.write_text(json.dumps(st))
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "tracked idle session idle-2 was never swept" in out
+    assert "still open" in out
+
+
+def test_a4_idle_population_below_plan_fails(tmp_path, capsys):
+    """A4: closure evidence for a SINGLE idle session does not cover the
+    plan §2 two-session tracked idle population - one lucky closure
+    event proves nothing about the planned population."""
+    opened = time.time() - 30 * 3600
+    sessions = [{"ts": ts_minutes_ago(1), "sid": "s1", "kind": "idle",
+                 "opened_epoch": opened, "opened_utc": ts_minutes_ago(1790),
+                 "closed_at": iso(opened + 24 * 3600), "detected": "closed"}]
+    args = _sweep_fixture(tmp_path, sessions)
+    evaluate(args)
+    assert "idle-sweep evidence covers only 1 tracked idle session(s)" \
+        in capsys.readouterr().out
+
+
+def test_a4_pending_idle_session_within_budget_is_legitimate(
+        tmp_path, capsys):
+    """A4 positive: an idle session still in the registry at the end of
+    the window but WITHIN its 25 h sweep budget (a recent generation
+    awaiting its first sweep) is not missing evidence."""
+    opened = time.time() - 30 * 3600
+    sessions = [{"ts": ts_minutes_ago(1), "sid": "idle-1", "kind": "idle",
+                 "opened_epoch": opened, "opened_utc": ts_minutes_ago(1790),
+                 "closed_at": iso(opened + 24 * 3600), "detected": "closed"}]
+    args = _sweep_fixture(tmp_path, sessions)
+    st_path = Path(args.state_file)
+    st = json.loads(st_path.read_text())
+    window_end = st["start_epoch"] + 14 * 86400
+    st["long_shells"] = [{"sid": "idle-2", "kind": "idle",
+                          "opened_epoch": window_end - 10 * 3600,
+                          "opened_utc": zts(window_end - 10 * 3600)}]
+    st_path.write_text(json.dumps(st))
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "never swept" not in out
+    assert "covers only" not in out
+
+
+# ----------------------------------------------------------------------
+# A5: doctor JSON evidence is structurally validated
+# ----------------------------------------------------------------------
+def test_a5_empty_doctor_json_object_is_not_evidence(tmp_path, capsys):
+    """A5: an EMPTY JSON object ({}) is not a doctor snapshot - rc=0
+    alone is not evidence."""
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l) for l in (mdir / "days.jsonl").read_text().splitlines()]
+    rows[0]["doctor"] = "{}"
+    wjsonl(mdir / "days.jsonl", rows)
+    evaluate(args)
+    assert "is not valid doctor evidence: empty JSON document" \
+        in capsys.readouterr().out
+
+
+def test_a5_malformed_doctor_json_is_rejected(tmp_path, capsys):
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l) for l in (mdir / "days.jsonl").read_text().splitlines()]
+    rows[0]["doctor"] = "{not json at all"
+    wjsonl(mdir / "days.jsonl", rows)
+    evaluate(args)
+    assert "is not valid doctor evidence: malformed JSON" \
+        in capsys.readouterr().out
+
+
+def test_a5_doctor_missing_mandatory_fields_is_rejected(tmp_path, capsys):
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l) for l in (mdir / "days.jsonl").read_text().splitlines()]
+    rows[0]["doctor"] = json.dumps(
+        {"schema": "uaeg.doctor", "schema_version": 1})
+    wjsonl(mdir / "days.jsonl", rows)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "is not valid doctor evidence" in out
+    assert "no checks recorded" in out
+    # a wrong schema is equally rejected
+    rows[0]["doctor"] = json.dumps({"status": "ok"})
+    wjsonl(mdir / "days.jsonl", rows)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "not a uaeg.doctor/v1 document" in out
+
+
+def test_a5_doctor_with_failing_checks_is_rejected(tmp_path, capsys):
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l) for l in (mdir / "days.jsonl").read_text().splitlines()]
+    doc = json.loads(_doctor_doc())
+    doc["checks"][0]["status"] = "FAIL"
+    rows[0]["doctor"] = json.dumps(doc)
+    wjsonl(mdir / "days.jsonl", rows)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "is not valid doctor evidence" in out
+    assert "check(s) FAILED" in out
+
+
+def test_a5_valid_doctor_document_is_accepted(tmp_path, capsys):
+    """A5: a complete, all-PASS uaeg.doctor/v1 document per the real
+    production contract is valid daily doctor evidence."""
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rc = evaluate(args)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "not valid doctor evidence" not in out
+
+
+# ----------------------------------------------------------------------
+# A6: storage metric completeness (None != 0)
+# ----------------------------------------------------------------------
+def test_a6_storage_samples_missing_mandatory_metrics_fail(
+        tmp_path, capsys):
+    """A6: a storage sample missing any mandatory metric is incomplete
+    evidence; the failure reports WHICH metrics are missing and in how
+    many samples."""
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l)
+            for l in (mdir / "storage.jsonl").read_text().splitlines()]
+    rows[0].pop("audit_rows")
+    rows[1].pop("active_jobs")
+    rows[2].pop("open_sessions")
+    rows[3].pop("disk_free_kb")
+    rows[4].pop("db_bytes")
+    wjsonl(mdir / "storage.jsonl", rows)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "storage metric completeness: 5 of" in out
+    for field in ("audit_rows", "active_jobs", "open_sessions",
+                  "disk_free_kb", "db_bytes"):
+        assert f"{field} missing in 1 sample(s)" in out
+    assert "incomplete rows are not valid storage evidence" in out
+
+
+def test_a6_all_incomplete_storage_rows_yield_no_valid_samples(
+        tmp_path, capsys):
+    """A6: when no storage row carries the mandatory metrics, none of
+    them count as valid storage samples."""
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l)
+            for l in (mdir / "storage.jsonl").read_text().splitlines()]
+    for r in rows:
+        r.pop("disk_free_kb")
+    wjsonl(mdir / "storage.jsonl", rows)
+    evaluate(args)
+    out = capsys.readouterr().out
+    assert "storage metric completeness: 289 of 289 sample(s) incomplete" \
+        in out
+    assert "disk_free_kb missing in 289 sample(s)" in out
+    assert "no storage metric samples recorded" in out
+    assert "insufficient storage samples" in out
+
+
+def test_a6_zero_valued_metrics_are_complete_evidence(tmp_path, capsys):
+    """A6: a legitimate ZERO (no audit rows, no active jobs, no open
+    sessions, no free disk) is a real measurement - only None (the
+    metric is unavailable) is incomplete evidence."""
+    args, mdir, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    rows = [json.loads(l)
+            for l in (mdir / "storage.jsonl").read_text().splitlines()]
+    for r in rows:
+        r.update({"audit_rows": 0, "active_jobs": 0, "open_sessions": 0,
+                  "disk_free_kb": 0})
+    wjsonl(mdir / "storage.jsonl", rows)
+    rc = evaluate(args)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "storage metric completeness" not in out
+
+
+# ----------------------------------------------------------------------
+# A7: reconciliation identity evidence fails closed
+# ----------------------------------------------------------------------
+def test_a7_missing_boot_stamp_is_unknown(tmp_path):
+    """A7: a running job row with a pid_start stamp but NO boot_id
+    stamp has incomplete identity evidence - UNKNOWN, never 'survived',
+    never a clean zero-stale PASS."""
+    db = _real_db(tmp_path)
+    cutoff = time.time() - 60
+    live = subprocess.Popen(["sleep", "30"])
+    try:
+        start = soak_driver._proc_start_time(live.pid)
+        assert start is not None
+        _stamp_job(tmp_path, "j", _current_boot(), start)
+        (tmp_path / "jobs" / "j" / "boot_id").unlink()
+        con = sqlite3.connect(db)
+        _insert_job(con, "j", live.pid, cutoff - 30)
+        con.commit()
+        con.close()
+        got = reconcile(tmp_path, cutoff)
+        assert got["status"] == "identity-unproven"
+        assert got["unproven_running_jobs"] == ["j"]
+        assert got["stale_running_jobs"] == 0
+    finally:
+        live.terminate()
+        live.wait()
+
+
+def test_a7_unreadable_proc_stat_is_unknown_not_dead(
+        tmp_path, monkeypatch):
+    """A7: the pid is ALIVE but its /proc/<pid>/stat cannot be read -
+    the survival verdict is UNKNOWN, never 'dead': an unreadable /proc
+    entry is not a confirmed death."""
+    db = _real_db(tmp_path)
+    cutoff = time.time() - 60
+    live = subprocess.Popen(["sleep", "30"])
+    try:
+        start = soak_driver._proc_start_time(live.pid)
+        assert start is not None
+        _stamp_job(tmp_path, "j", _current_boot(), start)
+        con = sqlite3.connect(db)
+        _insert_job(con, "j", live.pid, cutoff - 30)
+        con.commit()
+        con.close()
+        monkeypatch.setattr(soak_driver, "_proc_start_time", lambda pid: None)
+        got = reconcile(tmp_path, cutoff)
+        assert got["status"] == "identity-unproven"
+        assert got["unproven_running_jobs"] == ["j"]
+        assert got["stale_running_jobs"] == 0
+    finally:
+        live.terminate()
+        live.wait()
+
+
+def test_a7_unavailable_current_boot_id_is_unknown(tmp_path, monkeypatch):
+    """A7: without the CURRENT boot id the stamp comparison cannot run -
+    the verdict is UNKNOWN, never clean reconciliation."""
+    db = _real_db(tmp_path)
+    cutoff = time.time() - 60
+    live = subprocess.Popen(["sleep", "30"])
+    try:
+        start = soak_driver._proc_start_time(live.pid)
+        assert start is not None
+        _stamp_job(tmp_path, "j", _current_boot(), start)
+        con = sqlite3.connect(db)
+        _insert_job(con, "j", live.pid, cutoff - 30)
+        con.commit()
+        con.close()
+        monkeypatch.setattr(soak_driver, "_boot_id", lambda: "")
+        got = reconcile(tmp_path, cutoff)
+        assert got["status"] == "identity-unproven"
+        assert got["unproven_running_jobs"] == ["j"]
+    finally:
+        live.terminate()
+        live.wait()
