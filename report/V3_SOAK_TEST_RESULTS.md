@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Date | 2026-12-13 (UTC) |
+| Date | 2026-12-13 (UTC); readiness updated 2026-12-15 |
 | Status | **NOT STARTED — BLOCKED** (no staging infrastructure in this execution environment) |
 
 ## 1. Result
@@ -31,8 +31,17 @@ databases, the /proc PPID field was misread, and the RSS window was
 mislabeled). All seven are fixed in the harness remediation revision
 details: [V3_SOAK_TEST_PLAN.md](V3_SOAK_TEST_PLAN.md) §5 and
 [V3_SOAK_HARNESS_REMEDIATION_2026-12-14.md](V3_SOAK_HARNESS_REMEDIATION_2026-12-14.md).
-The harness now has executable regression coverage (93 unit + 2
-real-server e2e tests) in CI.
+A final residual audit (2026-12-15) then closed seven more evaluator/
+reconciliation defects (A1–A7: explained-downtime double counting,
+outages misclassified as restarts, fabricated identity zeros, incomplete
+idle-closure population evidence, unvalidated doctor JSON, incomplete
+storage rows counted as valid samples, and unreadable /proc entries
+misread as dead) — see
+[FINAL_RESIDUAL_CLOSURE_2026-12-15.md](FINAL_RESIDUAL_CLOSURE_2026-12-15.md).
+The harness now has executable regression coverage (120 unit + 2
+real-server e2e tests) in CI on every push, and the F1–F7 + A1–A7
+series are MERGED to `main` (PR #3 merge `a1a7df7`; post-merge CI run
+#60, 12/12 required jobs, API-verified 2026-12-15).
 
 These are HARNESS-level acceptance levels only. In particular:
 

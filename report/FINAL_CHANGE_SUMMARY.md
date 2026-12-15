@@ -1,8 +1,11 @@
-# FINAL CHANGE SUMMARY — UAEG v1.1.0 RELEASE CLOSURE (2026-12-14)
+# FINAL CHANGE SUMMARY — UAEG v1.1.0 RELEASE CLOSURE (updated 2026-12-15)
 
-One closure series delivered through the PR flow. No product code was
-changed; every modification is release-assurance tooling, CI wiring,
-documentation, or audit reporting.
+Two closure series delivered through the PR flow (the 2026-12-14
+closure, PR #3 — MERGED 2026-12-15 at `a1a7df7` with post-merge CI run
+#60, 12/12; and the 2026-12-15 residual closure, A1–A7 — see
+[FINAL_RESIDUAL_CLOSURE_2026-12-15.md](FINAL_RESIDUAL_CLOSURE_2026-12-15.md)).
+No product code was changed; every modification is release-assurance
+tooling, CI wiring, documentation, or audit reporting.
 
 ## Modified files and reasons
 
@@ -51,15 +54,31 @@ documentation, or audit reporting.
 
 ## Unresolved limitations
 
-1. G-2 (P1, delivery): the single-approver review requirement on a
-   single-collaborator repository deadlocks every merge, including this
-   one — owner decision required (OWNER_ACTION_LIST.md #1).
-2. G-1 (P2, governance): tag creation is not restricted by the
-   `protect-release-tags` ruleset — must be closed before tagging
-   (OWNER_ACTION_LIST.md #2).
+1. G-2 (P1, delivery): **RESOLVED 2026-12-15** — the owner merged PR #3
+   (merge commit `a1a7df7`, post-merge CI 12/12).
+2. G-1 (P2, governance): **CLOSED 2026-12-15** — the `creation` rule is
+   live on `protect-release-tags` (repository-admin bypass; corrected,
+   valid Rulesets API values).
 3. External gates unchanged: pentest, real-VPS acceptance, 14-day soak,
    infrastructure DR + RPO/RTO, SLO acceptance, signing, risk
-   acceptance, release approval (OWNER_ACTION_LIST.md #3–#8).
-4. Deferred P3 residuals (documented, unchanged): N-14, N-15, N-17, F6,
+   acceptance, release approval (OWNER_ACTION_LIST.md #3–#9).
+4. Exposed PATs: three chat-transmitted disposable tokens; the current
+   one is verifiably still active — revocation urgent
+   (OWNER_ACTION_LIST.md #10).
+5. Deferred P3 residuals (documented, unchanged): N-14, N-15, N-17, F6,
    N11, E-11, E-27, E-28, E-30 — review dates as recorded in the V3
    register.
+
+## 2026-12-15 residual closure (A1–A7)
+
+| File | Change | Reason (finding) |
+|---|---|---|
+| `tests/soak_driver.py` | targeted corrective patches: merged explained-downtime intervals + unexplained-residual gap judgment; identity-based restart classification (`outage`/`unknown` preserved separately); fail-closed server identity (no fabricated zeros); doctor-snapshot validation against the real uaeg.doctor/v1 contract; storage-metric completeness (None ≠ 0); `_job_survival` UNKNOWN for missing stamps/unreadable /proc | the seven residual audit findings A1–A7 (each reproduced before the fix) |
+| `tests/test_unit_soak_driver.py` | +26 regression tests; fixtures updated to the corrected contract (real doctor documents, the full two-session idle population, complete storage rows); `test_identity_changed_semantics` updated to the corrected identity rule | regression coverage for every A-fix; discriminating tests fail on the pre-fix code |
+| `report/FINAL_RESIDUAL_CLOSURE_2026-12-15.md` | NEW — the residual-round record (findings matrix, evidence, governance actions) | the mandated documentation of the corrective work |
+| `report/FINAL_PRODUCTION_AUDIT.md`, `report/FINAL_ACCEPTANCE_REGISTER.md`, `report/FINAL_RELEASE_VERIFICATION.md`, `report/FINAL_CHANGE_SUMMARY.md`, `report/OWNER_ACTION_LIST.md`, `report/V3_SOAK_TEST_RESULTS.md`, `report/V3_SOAK_HARNESS_REMEDIATION_2026-12-14.md`, `report/V3_SOAK_TEST_PLAN.md`, `report/V3_PRODUCTION_GO_NO_GO.md` | synchronized with the actual repository state: PR #3 MERGED (`a1a7df7`, run #60 12/12), F1–F7 merged, the A1–A7 round recorded, G-1/G-2 closed, test counts current | documentation-consistency corrections (no fabricated acceptance) |
+
+Tests executed this round (local, on the fixed tree): the FULL suite
+642 passed (soak coverage 120 unit + 2 e2e); `ruff check .` clean;
+the new A-tests verified to FAIL against the pre-fix driver.
+Runtime dependencies, product code, and the CI workflow: unchanged.

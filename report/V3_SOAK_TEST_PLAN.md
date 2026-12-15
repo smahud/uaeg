@@ -146,12 +146,13 @@ explicitly (the driver refuses to run without a verifiable anchor):
         # add: --tls-ca /etc/letsencrypt/live/<host>/fullchain.pem (certbot)
         # add: --jobs-cap-bytes <exec.max_total_job_bytes as configured>
 
-Regression coverage for the harness itself (93 unit + 2 real-server e2e
+Regression coverage for the harness itself (120 unit + 2 real-server e2e
 tests, `tests/test_unit_soak_driver.py` /
 `tests/test_e2e_soak_driver.py`) runs in CI on every push; the prior
 round's "functional smoke" claim is now backed by executable tests
-instead of session evidence, and every defect fixed in this round
-(F1-F7) has a named regression test.
+instead of session evidence, and every defect fixed in the closure
+rounds (S1–S6, F1–F7 and the 2026-12-15 residual findings A1–A7) has
+a named regression test.
 
 ## 6. Interruption / resume policy
 
