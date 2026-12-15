@@ -53,6 +53,17 @@ UAEG on that machine. This is a deliberate MVP trade-off, not an oversight
   creates a NEW key ID entry (the old row is kept for audit); the agent must be reconfigured
   with the new secret. Rotation deliberately terminates nothing — it is routine credential
   hygiene for a key that is still trusted, not the response to a compromise.
+- **Accepted presentations (K-1, fixed 2026-12-16):** a valid key is accepted as the literal
+  `Authorization: Bearer <key>` header (recommended), a doubled `Bearer Bearer <key>`, the
+  raw token in `Authorization`, an `X-API-Key`/`API-Key` header, HTTP Basic with the key as
+  username (also the wire form of `https://<key>@host/mcp` userinfo), or a
+  `?key=`/`?api_key=`/`?apikey=`/`?token=` query parameter. Every presentation feeds the
+  SAME single SHA-256 verifier lookup — presentation never weakens the credential: a wrong
+  or foreign value in any slot simply fails the lookup (401). Duplicate `Authorization`
+  headers are still rejected outright (anti-smuggling, audit B), and a database failure
+  during resolution still fails closed. Query parameters are accepted for client
+  compatibility only; URLs can be logged by intermediate proxies, so prefer a header form
+  wherever the platform allows one ([USAGE.md](./USAGE.md)).
 
 ## TLS guidance
 

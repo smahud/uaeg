@@ -355,10 +355,33 @@ Prints the installed version, e.g. `uaeg 0.2.0`.
 Give the platform two things:
 
 - **Server URL:** `https://HOST:3902/mcp` (Streamable HTTP transport)
-- **Header:** `Authorization: Bearer <UAEG_AGENT_KEY>`
+- **The agent key** (from `uaeg generate` or the dashboard)
+
+The canonical presentation is the custom header `Authorization: Bearer
+<UAEG_AGENT_KEY>`. Since the 2026-12-16 key-acceptance fix (finding K-1), the
+same valid key is accepted in every standard credential form hosted clients
+actually send, so a platform whose connector only offers a generic
+token/API-key field works too:
+
+| Presentation | Example |
+|---|---|
+| Bearer header (recommended) | `Authorization: Bearer uaeg_Qm7z...` |
+| Bearer header, doubled scheme | `Authorization: Bearer Bearer uaeg_Qm7z...` |
+| Raw token in Authorization | `Authorization: uaeg_Qm7z...` |
+| API-key headers | `X-API-Key: uaeg_Qm7z...` (also `API-Key`) |
+| HTTP Basic, key as username | `Authorization: Basic base64("uaeg_Qm7z...:")` |
+| URL userinfo | `https://uaeg_Qm7z...@host:3902/mcp` |
+| Query parameters | `https://host:3902/mcp?key=uaeg_Qm7z...` (also `api_key`, `apikey`, `token`) |
+
+All presentations resolve through the SAME SHA-256 verifier lookup — the
+stored secret scheme is unchanged, so keys generated before the update work
+unchanged. `Bearer` remains the recommended form: query parameters can leak
+into URLs that intermediate proxies log, so prefer a header form whenever
+the platform allows one. Multiple presentations on one request are tried in
+the order listed above (Authorization first).
 
 Most clients that support remote MCP servers accept something shaped like this (field names
-vary; what matters is the URL, the transport, and the custom header):
+vary; what matters is the URL, the transport, and the credential):
 
 ```json
 {
@@ -385,7 +408,9 @@ mcp_servers:
 
 1. Adding an **external (remote) MCP server** — not only local stdio servers.
 2. The **Streamable HTTP** transport with JSON responses.
-3. **Custom request headers**, specifically `Authorization: Bearer ...`.
+3. Passing the agent key as the credential — a custom `Authorization: Bearer ...`
+   header, an API-key header, a token field, or the key in the URL (all accepted;
+   see the table above).
 4. Reaching a URL with an **explicit port** (`https://host:3902/mcp`).
 5. Trusting your server certificate (see [CONFIGURATION.md](./CONFIGURATION.md) for TLS
    modes; most hosted clients reject self-signed certificates).

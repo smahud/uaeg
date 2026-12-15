@@ -236,12 +236,20 @@ table is documented in `uaeg --help` and [docs/USAGE.md](docs/USAGE.md).
 ## Platform compatibility
 
 UAEG works with any hosted platform that lets you add an **external MCP server over
-Streamable HTTP** and set a **custom `Authorization` header** on its requests. The platform
+Streamable HTTP** and pass the agent key as the credential. The canonical
+presentation is a custom `Authorization: Bearer <key>` header; since the
+2026-12-16 key-acceptance fix the same valid key is ALSO accepted in the other
+standard credential forms hosted clients actually send — the raw token in
+`Authorization`, a doubled `Bearer Bearer <key>`, `X-API-Key`/`API-Key` headers,
+HTTP Basic with the key as username (which is what `https://<key>@host/mcp`
+userinfo becomes), and `?key=`/`?api_key=`/`?token=` query parameters (see
+[docs/USAGE.md](docs/USAGE.md) and the
+[fix report](report/KEY_ACCEPTANCE_FIX_2026-12-16.md)). The platform
 must be able to reach a URL with an explicit port (`https://host:3902/mcp`) and trust the
 server certificate.
 
-Platforms that cannot add external MCP servers — stdio-only clients, locked integration
-catalogs, clients that cannot set custom headers — are **unsupported**, and UAEG does not
+Platforms that cannot add external MCP servers at all — stdio-only clients, locked integration
+catalogs, clients that cannot pass any credential — are **unsupported**, and UAEG does not
 claim compatibility with them (FR-006).
 
 A platform's built-in terminal or filesystem tools are **not redirected to the VPS**; they

@@ -6,41 +6,191 @@
   even for long-lived MCP sessions.
 - Only SHA-256 verifiers are stored; the presented token is hashed and
   looked up - the secret itself never touches the database.
-- Inside tools, ``request_key()`` re-reads the Authorization header from the
+- Inside tools, ``request_key()`` re-reads the credentials from the
   live request (via MCP Context), giving accurate audit identity even when
   a session outlives a key rotation.
+
+K-1 (key-acceptance fix, 2026-12-16): a valid agent key was accepted in
+exactly ONE presentation - the literal ``Authorization: Bearer <token>``
+header. The same valid, active key presented the way real hosted MCP
+clients actually send credentials was rejected with 401 ("missing bearer
+token") while the key, endpoint, TLS and service were all correct:
+
+- the raw token in ``Authorization`` (platforms whose credential field is
+  injected verbatim, without a scheme);
+- a doubled scheme ``Authorization: Bearer Bearer <key>`` (a UI that
+  prepends ``Bearer`` onto an operator-pasted full header);
+- ``X-API-Key`` / ``API-Key`` headers (the de-facto API-key convention);
+- HTTP Basic with the key as the username - which is also what an
+  ``https://<key>@host/mcp`` URL userinfo becomes on the wire;
+- query parameters ``?key=`` / ``?api_key=`` / ``?apikey=`` / ``?token=``
+  (URL/key field style).
+
+``candidate_tokens()`` resolves the token from every one of those
+locations (in that priority order) and feeds each candidate into the SAME
+``sha256`` verifier lookup - nothing about the stored verifier or the
+secret scheme changes, so already-issued keys work the moment the update
+lands and newly generated keys are exactly as safe as before. The
+duplicate-Authorization anti-smuggling rejection (audit B, 2026-12-13),
+the fail-closed-on-database-error semantics and the 401 reason strings
+are all preserved verbatim.
 """
 
 from __future__ import annotations
 
+import base64
 import logging
 from typing import Any
+from urllib.parse import parse_qsl
 
 from . import security
 from .db import Store
 
 log = logging.getLogger("uaeg.auth")
 
+#: Header names (lowercase) that may carry the agent key directly.
+_API_KEY_HEADERS = ("x-api-key", "api-key")
+
+#: Query-string parameter names (in priority order) that may carry the key.
+_KEY_QUERY_PARAMS = ("key", "api_key", "apikey", "token")
+
+
+def _header_value(headers: Any, name: str) -> str | None:
+    """Case-insensitive single header lookup (dict or starlette Headers)."""
+    if headers is None:
+        return None
+    get = headers.get if hasattr(headers, "get") else None
+    if get is not None:
+        try:
+            value = get(name)
+        except Exception:  # noqa: BLE001 - starlette Headers never raises,
+            value = None  # but a mapping-like object might
+        if value is not None:
+            return value
+    for k, v in (headers.items() if hasattr(headers, "items") else []):
+        if str(k).lower() == name:
+            return v
+    return None
+
+
+def _strip_bearer_prefixes(token: str) -> str:
+    """Remove REPEATED ``bearer`` scheme words (``Bearer Bearer <key>``).
+
+    A UI that prepends ``Bearer`` to an operator-pasted full header value
+    produces ``Bearer Bearer <key>``; the extra scheme words are stripped
+    until the remainder no longer starts with the scheme. A plain
+    ``Bearer <key>`` is unaffected; a multi-word token that merely happens
+    to contain spaces is unaffected unless its words literally repeat the
+    scheme from the front.
+    """
+    while True:
+        lowered = token.lower()
+        if lowered.startswith("bearer "):
+            token = token[7:].strip()
+            continue
+        if lowered == "bearer":
+            return ""
+        return token
+
 
 def extract_bearer_token(headers: Any) -> str | None:
     """Extract the bearer token from mapping-like headers (case-insensitive)."""
     if headers is None:
         return None
-    get = headers.get if hasattr(headers, "get") else (lambda k, d=None: d)
-    value = get("authorization")
-    if value is None:
-        # starlette Headers are already case-insensitive; plain dicts are not
-        for k, v in (headers.items() if hasattr(headers, "items") else []):
-            if str(k).lower() == "authorization":
-                value = v
-                break
+    value = _header_value(headers, "authorization")
     if not value:
         return None
     value = str(value)
     if not value.lower().startswith("bearer "):
         return None
-    token = value[7:].strip()
+    token = _strip_bearer_prefixes(value[7:].strip())
     return token or None
+
+
+def _basic_candidates(value: str) -> list[str]:
+    """Username/password components of an ``Authorization: Basic <b64>``.
+
+    Hosted platforms that only offer a generic credential field - or a URL
+    userinfo ``https://<key>@host/mcp``, which httpx turns into Basic auth -
+    land here. Both the username and the password component are offered as
+    candidate tokens (platforms disagree on which slot carries the key);
+    the SHA-256 verifier lookup decides - nothing is accepted on shape.
+    Malformed base64 or non-UTF-8 payloads yield no candidates.
+    """
+    payload = value[6:].strip()
+    if not payload:
+        return []
+    try:
+        decoded = base64.b64decode(payload, validate=False).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return []
+    if ":" in decoded:
+        user, _, password = decoded.partition(":")
+        return [part.strip() for part in (user, password) if part.strip()]
+    decoded = decoded.strip()
+    return [decoded] if decoded else []
+
+
+def candidate_tokens(headers: Any, query_string: str | bytes | None = None) -> list[str]:
+    """Ordered, de-duplicated candidate agent-key tokens for one request.
+
+    Priority order (first match wins at lookup time):
+
+    1. ``Authorization: Bearer <key>`` (any scheme case, extra inner
+       whitespace, repeated ``bearer`` scheme words tolerated);
+    2. the raw ``Authorization: <key>`` value (no scheme at all);
+    3. ``X-API-Key`` / ``API-Key`` headers;
+    4. ``Authorization: Basic`` username, then password component;
+    5. query-string parameters ``key`` / ``api_key`` / ``apikey`` / ``token``.
+
+    Every candidate goes through the identical SHA-256 verifier lookup in
+    ``resolve_key`` - presentation never weakens the credential: a wrong or
+    foreign token simply fails the lookup. Duplicate Authorization HEADERS
+    are not handled here (the middleware rejects them outright, audit B).
+    """
+    candidates: list[str] = []
+
+    auth = _header_value(headers, "authorization")
+    if auth:
+        auth = str(auth)
+        lowered = auth.lower()
+        if lowered.startswith("bearer "):
+            bearer = extract_bearer_token({"authorization": auth})
+            if bearer:
+                candidates.append(bearer)
+        elif lowered.startswith("basic "):
+            candidates.extend(_basic_candidates(auth))
+        else:
+            # raw credential without a scheme: offer it verbatim
+            raw = auth.strip()
+            if raw:
+                candidates.append(raw)
+
+    for name in _API_KEY_HEADERS:
+        value = _header_value(headers, name)
+        if value:
+            value = str(value).strip()
+            if value:
+                candidates.append(value)
+
+    if query_string:
+        if isinstance(query_string, (bytes, bytearray)):
+            query_string = bytes(query_string).decode("latin-1")
+        try:
+            params = parse_qsl(query_string, keep_blank_values=False)
+        except ValueError:  # pragma: no cover - parse_qsl is total
+            params = []
+        for name, value in params:
+            if name.lower() in _KEY_QUERY_PARAMS and value:
+                candidates.append(value)
+
+    out: list[str] = []
+    seen = set()
+    for token in candidates:
+        if token and token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out
 
 
 def count_authorization_headers(scope_headers: list[tuple[bytes, bytes]]) -> int:
@@ -108,16 +258,24 @@ class BearerAuthMiddleware:
             k.decode("latin-1").lower(): v.decode("latin-1")
             for k, v in raw_headers
         }
-        token = extract_bearer_token(headers)
+        query = scope.get("query_string", b"")
+        if isinstance(query, (bytes, bytearray)):
+            query = bytes(query).decode("latin-1")
+        candidates = candidate_tokens(headers, query)
+
+        key = None
         try:
-            key = resolve_key(token, self.store)
+            for token in candidates:
+                key = resolve_key(token, self.store)
+                if key is not None:
+                    break
         except Exception:  # noqa: BLE001 - B (audit 2026-12-13): a database
             # failure during authentication must DENY, never crash the
             # listener or fall back to an unauthenticated pass.
             log.exception("key resolution failed - denying the request")
             key = None
         if key is None:
-            reason = "missing" if not token else "invalid or revoked"
+            reason = "missing" if not candidates else "invalid or revoked"
             await _send_json(
                 send,
                 401,
@@ -128,7 +286,7 @@ class BearerAuthMiddleware:
                 },
                 extra_headers=[(b"www-authenticate", b'Bearer error="invalid_token"')],
             )
-            if token:
+            if candidates:
                 log.warning("rejected MCP request with %s bearer token", reason)
             return
 
@@ -156,16 +314,27 @@ async def _send_json(send, status: int, payload: dict, extra_headers=None) -> No
 def request_key(ctx, store: Store) -> dict[str, Any] | None:
     """Best-effort identity resolution from inside a tool call.
 
-    Prefers the live HTTP request (fresh per call); falls back to None when
-    no request context is available (e.g. direct programmatic invocation).
+    Prefers the live HTTP request (fresh per call) using the SAME
+    credential-resolution contract as the middleware (K-1: every accepted
+    presentation must resolve identity, not just ``Authorization: Bearer``
+    - otherwise a client that authenticated via ``X-API-Key`` would pass
+    the middleware yet be denied inside every tool). Falls back to None
+    when no request context is available (e.g. direct programmatic
+    invocation).
     """
     try:
         request = getattr(ctx, "request_context", None)
         request = getattr(request, "request", None) if request else None
         if request is not None:
             headers = getattr(request, "headers", None)
-            token = extract_bearer_token(headers)
-            return resolve_key(token, store)
+            query = None
+            url = getattr(request, "url", None)
+            if url is not None:
+                query = getattr(url, "query", None)
+            for token in candidate_tokens(headers, query):
+                key = resolve_key(token, store)
+                if key is not None:
+                    return key
     except Exception:  # noqa: BLE001 - identity is best-effort
         log.debug("request_key fallback failed", exc_info=True)
     return None
