@@ -2,8 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Decision date | 2026-12-13 (UTC) |
-| Candidate | `5d3728224024d52ecfe4deefe1dcbc21e959314e` (code state) + the final documentation commit; CI run 49111111823 — 12/12 required jobs success |
+| Decision date | 2026-12-13 (UTC); delivery/gate evidence updated 2026-12-15 (no decision change) |
+| Candidate at decision time | `5d3728224024d52ecfe4deefe1dcbc21e959314e` (code state) + the final documentation commit; CI run 49111111823 — 12/12 required jobs success |
+| Verified main state since (2026-12-15) | PR #3 MERGED at `a1a7df70473b4776bfeeeacae69ae69f5cbb6281` (the S1–S6 + F1–F7 closure series); post-merge CI run #60 (`49497530685`), 12/12 required jobs, API-verified; the 2026-12-15 residual harness closure (A1–A7) is delivered on top through the same PR flow — [FINAL_RESIDUAL_CLOSURE_2026-12-15.md](FINAL_RESIDUAL_CLOSURE_2026-12-15.md) |
 | Approved deployment profile (only) | **dedicated, isolated, single-operator VPS/VM** |
 
 ## DECISION: **CONDITIONALLY READY — STAGING APPROVED**
@@ -27,7 +28,7 @@ enforcement.
 | Gate | Requirement | Status | Evidence |
 |---|---|---|---|
 | G1 | Engineering defects closed | **PASS** | V3 register: 26 fixed (all P1/P2), 9 P3 residuals all documented with mitigation + review date |
-| G2 | Full regression suite passes | **PASS** | 475 unit + 45 e2e + 56 + 13 + 291 contract; CI run 49111111823, 12/12 |
+| G2 | Full regression suite passes | **PASS** | 475 unit + 45 e2e + 56 + 13 + 291 contract at decision time (run 49111111823, 12/12); extended by the closure rounds to 642 tests locally on the 2026-12-15 tree, with the merged `main` verified by run #60 (12/12, API-verified) |
 | G3 | Security assessment complete | **PASS (internal)** | V3_SECURITY_ASSESSMENT: no unresolved Critical/High; residuals P3-documented |
 | G4 | Independent penetration test passed | **BLOCKED** | engagement package COMPLETE (scope + RoE + authorization template); no tester engaged — V3_PENETRATION_TEST_RESULTS |
 | G5 | Supply chain and SBOM verified | **PASS** | pins exact; pip-audit clean; SBOM full closure validated; actions SHA-pinned; containers digest-pinned; N-11 eval removed |
@@ -37,8 +38,8 @@ enforcement.
 | G9 | Genuine 14-day soak passed | **NOT STARTED — BLOCKED** | driver SHIPPED and smoke-tested; no staging host — V3_SOAK_TEST_RESULTS |
 | G10 | Disaster recovery verified | **BLOCKED (infra)** | local cycle PASS (reproducible script); VPS drills + measured RPO/RTO outstanding — V3_DISASTER_RECOVERY_RESULTS |
 | G11 | Operations and monitoring accepted | **PASS** | docs verified against implementation; monitoring behaviors (TLS expiry re-check, retention sweeps, alerts guidance) present and tested |
-| G12 | Branch protection and PR governance enforced | **PASS** | 12 strict checks, 1 approval + stale dismissal, no force-push/deletion, tag ruleset, conversation resolution + admin enforcement enabled as this session's final step (live-verify via API; delivery exception documented in V3_FINAL_INDEPENDENT_AUDIT §3) |
-| G13 | Exact-SHA release CI passed | **PASS** | run 49111111823 on `5d37282` (12/12); the release workflow additionally enforces the authoritative-latest-run gate at tag time (unit-tested negative matrix) |
+| G12 | Branch protection and PR governance enforced | **PASS** | 12 strict checks, 1 approval + stale dismissal, no force-push/deletion, tag ruleset (`deletion` + `non_fast_forward` + `creation` since 2026-12-15, repository-admin bypass only), conversation resolution + admin enforcement enabled (live-verify via API; the G-2 delivery deadlock was resolved by the owner's merge of PR #3) |
+| G13 | Exact-SHA release CI passed | **PASS** | run 49111111823 on `5d37282` (12/12) at decision time; since then: PR #3 merged at `a1a7df7` with the post-merge run #60 (12/12, API-verified 2026-12-15); the release workflow additionally enforces the authoritative-latest-run gate at tag time (unit-tested negative matrix) |
 | G14 | Official release approved | **BLOCKED** | requires G6 signing + G4/G7/G9/G10 + explicit owner approval; no tag, no release created — V3_RELEASE_VERIFICATION |
 | G15 | Owner production risk acceptance | **BLOCKED** | the root-execution risk statement (§3 below) must be formally accepted by the owner |
 

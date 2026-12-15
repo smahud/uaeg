@@ -5,7 +5,7 @@
 | Date | 2026-12-14 (UTC) |
 | Scope | `tests/soak_driver.py`, its regression tests, its e2e tests, affected documentation only |
 | Trigger | Independent follow-up audit of PR #3 at HEAD `9feb177930febb05b47df518255c131b19741649` (7 harness findings, F1–F7) |
-| Status | **HARNESS REMEDIATION IMPLEMENTED — unit + e2e + lint gates green locally; CI run pending push (owner action)** |
+| Status | **HARNESS REMEDIATION MERGED — the series landed on `main` through PR #3 (merge commit `a1a7df7`, 2026-12-15); post-merge CI run #60 (`49497530685`) 12/12 required jobs green (API-verified). A further residual audit (A1–A7) was closed on top on 2026-12-15: [FINAL_RESIDUAL_CLOSURE_2026-12-15.md](FINAL_RESIDUAL_CLOSURE_2026-12-15.md)** |
 
 This record covers the HARNESS only. It does not change the acceptance
 state of the soak itself (the 14-day staging run is still NOT STARTED) or
@@ -49,13 +49,17 @@ digest-pinned container verifications, and gitleaks (the diff contains
 no credentials; the only `uaeg_` string in the diff is a deliberately
 fake token used by the secret-leak regression test).
 
-## 3. Acceptance-level distinctions (unchanged by this round)
+## 3. Acceptance-level distinctions (updated 2026-12-15)
 
-- Harness implementation: COMPLETE (this revision).
-- Harness unit + e2e regression coverage: COMPLETE, green.
-- Remote CI on the remediation commit: PENDING the owner's push (the
-  harness tests run in CI on every push; no CI run exists for this
-  commit until it is pushed).
+- Harness implementation: COMPLETE (this revision; extended by the
+  2026-12-15 residual closure A1–A7).
+- Harness unit + e2e regression coverage: COMPLETE, green (93 unit + 2
+  e2e at this revision; 120 unit + 2 e2e after the residual round).
+- Remote CI on the remediation commits: COMPLETE — the series merged
+  through PR #3 (`e7f1f63` → `923f26d` → merge `a1a7df7`); the
+  branch runs #58 (failure on the freshly-booted-host issue) → #59
+  (`923f26d`, success) are superseded by the post-merge run #60 on
+  `main` (12/12 required jobs, API-verified 2026-12-15).
 - The actual 14-day staging soak: NOT STARTED — Gate G9 remains BLOCKED.
 - External platform acceptance / penetration test / DR drills / release:
   NOT COMPLETE (owner actions #3, #4, #6, #8).

@@ -36,6 +36,19 @@ creating start_epoch, appending interruption history or otherwise
 consuming soak duration, and a health-only run (session=None) is never
 possible: an authenticated MCP workload is mandatory.
 
+Residual closure round (2026-12-15, findings A1-A7): explained
+    downtime intervals are MERGED before coverage arithmetic and every
+    monitoring gap is judged by its UNEXPLAINED residual; restart
+    classification is identity-based (an outage with an unchanged
+    identity is recorded as an outage, never as a restart); an incomplete
+    server identity is UNKNOWN, never fabricated zeros; idle PTY
+    closure evidence must cover the FULL tracked population and the
+    persisted registry; daily doctor snapshots are validated against the
+    real uaeg.doctor/v1 contract; storage samples must carry their
+    mandatory metrics; and job reconciliation treats unreadable /proc
+    entries and missing identity stamps as UNKNOWN, never as dead
+    processes.
+
 Modes:
     (default)  run the workload + metrics recorder until the duration
                has elapsed (resumable: a state file records the start;
@@ -129,6 +142,15 @@ RESTART_WINDOW_EXPLAIN_CAP_S = 900
 # A UTC calendar day needs a doctor snapshot when it covers at least
 # this much soak time (sub-minute slivers at the window edges excluded).
 DOCTOR_DAY_MIN_OVERLAP_S = 60
+# A6: the metrics a storage.jsonl row must carry to count as a VALID
+# storage sample: database size, audit row count, active-job count, open
+# session count and the disk-free measurement. A missing (None) field
+# is UNAVAILABLE evidence - distinct from a legitimate zero value,
+# which is complete evidence.
+STORAGE_REQUIRED_FIELDS = (
+    "db_bytes", "audit_rows", "active_jobs", "open_sessions",
+    "disk_free_kb",
+)
 
 
 def utcnow() -> str:
@@ -143,6 +165,22 @@ def parse_db_ts(ts: str) -> float:
 def parse_ts(ts: str) -> float:
     return dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=dt.timezone.utc).timestamp()
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) \
+        -> list[tuple[float, float]]:
+    """A1: the UNION of downtime intervals - overlapping or ADJACENT
+    intervals collapse into one, so the same second of downtime is never
+    counted twice in coverage arithmetic."""
+    out: list[tuple[float, float]] = []
+    for g, r in sorted(intervals):
+        if g > r:
+            continue  # defensive: a reversed pair is not an interval
+        if out and g <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], r))
+        else:
+            out.append((g, r))
+    return out
 
 
 def jline(path: Path, obj: dict) -> None:
@@ -263,21 +301,44 @@ def server_identity() -> tuple[int, int, str] | None:
     """(pid, kernel start ticks, boot id) - F4: detects a server restart
     even between two health probes and even across a driver restart, and
     distinguishes an ordinary service restart (pid/start change, same
-    boot) from an OS reboot (boot id change)."""
+    boot) from an OS reboot (boot id change). A3: an identity whose
+    process start time cannot be read, or whose boot id is unavailable,
+    is UNKNOWN (None) - a zero start time or an empty boot id would be
+    fabricated identity evidence, never valid components."""
     pid = server_pid()
     if pid is None:
         return None
     start = _proc_start_time(pid)
-    return (pid, start if start is not None else 0, _boot_id())
+    boot = _boot_id()
+    if start is None or not boot:
+        return None
+    return (pid, start, boot)
+
+
+def _identity_complete(ident) -> bool:
+    """A usable process identity (A3): a positive pid, a NON-ZERO process
+    start time and a non-empty boot id. Zero or empty components are
+    fabricated placeholders, not identity evidence."""
+    try:
+        pid, start, boot = ident[0], ident[1], ident[2]
+    except (TypeError, IndexError):
+        return False
+    return (isinstance(pid, int) and pid > 0
+            and isinstance(start, int) and start > 0
+            and isinstance(boot, str) and bool(boot.strip()))
 
 
 def identity_changed(prev: list, cur: list) -> bool:
-    """True when the persisted and observed identities prove a restart:
-    a PID change, a process start-time change (same boot, PID reuse) or
-    a boot-id change (OS reboot)."""
+    """True when the persisted and observed identities PROVE a restart:
+    a PID change, a process start-time change (same boot, PID reuse) or a
+    boot-id change (OS reboot). A3: an incomplete identity on either
+    side is inconclusive - an empty-to-valid identity transition is
+    never a confirmed restart."""
+    if not _identity_complete(prev) or not _identity_complete(cur):
+        return False
     if prev[:2] != cur[:2]:
         return True
-    return len(prev) > 2 and len(cur) > 2 and prev[2] != cur[2]
+    return prev[2] != cur[2]
 
 
 def page_size() -> int:
@@ -402,23 +463,29 @@ def _job_survival(data_dir: Path, job_id: str, pid: int | None) -> str:
     process is still running - legitimately survived), 'dead' (the pid
     is gone, or provably not our process), 'recycled' (a DIFFERENT
     process now owns the pid - boot-id or start-time mismatch), or
-    'unknown' (F5C PID-reuse protection: the identity cannot be
-    established for a live pid - legacy unstamped rows - so survival
-    must never be claimed). Mirrors uaeg's own strict identity rule
+    'unknown' (F5C PID-reuse protection + A7: the identity cannot be
+    established for a live pid - legacy unstamped rows, a missing boot
+    or start stamp, an unavailable current boot id, or an UNREADABLE
+    /proc entry - so survival must never be claimed, and death must
+    never be confirmed either). Mirrors uaeg's own strict identity rule
     (boot_id + pid + start time), never /proc/<pid> existence alone."""
     if not pid:
         return "dead"
     stamp_dir = Path(data_dir) / "jobs" / str(job_id)
-    stamped_boot = _read_stamp_text(stamp_dir / "boot_id") or ""
+    stamped_boot = _read_stamp_text(stamp_dir / "boot_id") or None
     stamped_start = _read_stamp_text(stamp_dir / "pid_start")
     if not Path(f"/proc/{pid}").exists():
-        return "dead"
-    if stamped_start is None:
-        # Unstamped legacy row with a live pid: /proc existence proves
-        # nothing (the pid may be reused) - UNKNOWN, not survived.
+        return "dead"  # the pid is gone: a confirmed death
+    if stamped_start is None or stamped_boot is None:
+        # Unstamped/legacy row with a live pid: /proc existence proves
+        # nothing (the pid may be reused) - UNKNOWN, not survived. A7: a
+        # missing boot-id stamp is just as inconclusive as a missing
+        # start stamp; neither proves survival.
         return "unknown"
     current_boot = _boot_id()
-    if stamped_boot and current_boot and stamped_boot != current_boot:
+    if not current_boot:
+        return "unknown"  # no boot identity available: inconclusive (A7)
+    if stamped_boot != current_boot:
         return "recycled"  # different kernel boot: the pid was reused
     try:
         expected = int(stamped_start)
@@ -426,7 +493,7 @@ def _job_survival(data_dir: Path, job_id: str, pid: int | None) -> str:
         return "unknown"
     live_start = _proc_start_time(pid)
     if live_start is None:
-        return "dead"
+        return "unknown"  # pid alive, stat unreadable: NOT dead (A7)
     return "alive" if live_start == expected else "recycled"
 
 
@@ -612,13 +679,39 @@ def _health_tail(mdir: Path) -> dict | None:
 # ----------------------------------------------------------------------
 # F4: restart events carry an explicit type and reconciliation evidence
 # ----------------------------------------------------------------------
+def _classify_restart(old, new) -> tuple[str, bool]:
+    """A2: classify an observed recovery from PROCESS IDENTITY evidence -
+    health-check recovery alone never proves a restart. Returns
+    (type, confirmed):
+
+      os-reboot         boot id changed between the two identities
+      service-restart   pid or process start time changed, same boot
+      outage            both identities are complete and UNCHANGED - the
+                        health check failed for another reason (network,
+                        proxy, health endpoint); preserved as a separate
+                        event type, never counted as a restart
+      unknown           identity evidence missing or incomplete on
+                        either side - inconclusive
+
+    Only the confirmed types are restart evidence for the evaluator."""
+    if old and new and _identity_complete(old) and _identity_complete(new):
+        if old[2] != new[2]:
+            return "os-reboot", True
+        if old[:2] != new[:2]:
+            return "service-restart", True
+        return "outage", False
+    return "unknown", False
+
+
 def build_restart_event(detected: str, gap_start: float, recovered_at: float,
                         data_dir: Path, prev_identity=None,
                         new_identity=None) -> dict:
-    """Build one restart event. 'type' distinguishes an OS reboot (boot
-    id change) from an ordinary service restart - an OS reboot is NEVER
-    inferred from a service restart (F3D) - and the reconciliation
-    evidence is the structured F5 result (never a bare zero)."""
+    """Build one restart/outage event. 'type' comes from the identity
+    evidence (A2): an OS reboot (boot id change), an ordinary service
+    restart (pid/start-time change), an OUTAGE (identity unchanged - the
+    server never restarted) or UNKNOWN (incomplete identity, A3) - and
+    the reconciliation evidence is the structured F5 result (never a
+    bare zero)."""
     evt: dict = {
         "ts": utcnow(),
         "detected": detected,
@@ -632,9 +725,7 @@ def build_restart_event(detected: str, gap_start: float, recovered_at: float,
         evt["server_before"] = old
     if new:
         evt["server_after"] = new
-    boot_changed = bool(
-        old and new and len(old) > 2 and len(new) > 2 and old[2] != new[2])
-    evt["type"] = "os-reboot" if boot_changed else "service-restart"
+    evt["type"], evt["confirmed"] = _classify_restart(old, new)
     evt.update(reconcile(Path(data_dir), gap_start))
     return evt
 
@@ -686,7 +777,12 @@ class ServerRestartTracker:
         if identity is None:
             return None
         cur = list(identity)
-        if self._prev is None:
+        if self._prev is None or not _identity_complete(self._prev):
+            # A3: an unavailable or incomplete persisted identity
+            # (legacy 2-field state, a fabricated zero start) proves
+            # nothing - the first COMPLETE observation replaces it
+            # WITHOUT recording a restart: an empty-to-valid identity
+            # transition is evidence of nothing.
             self._adopt(cur)
             return None
         if identity_changed(self._prev, cur):
@@ -1156,6 +1252,44 @@ def _row_ts(row: dict) -> float | None:
         return None
 
 
+def _doctor_evidence_problem(doc) -> str:
+    """A5: validate one recorded `uaeg doctor --json` snapshot against
+    the production contract (src/uaeg/cli.py, uaeg.doctor/v1: checks[]
+    with PASS|FAIL, notes[], summary, exit_code). An empty object,
+    malformed JSON, missing mandatory fields or failing checks is NOT
+    doctor evidence. Returns '' when the snapshot is complete
+    successful doctor output, else the reason."""
+    if not isinstance(doc, str) or not doc.strip():
+        return "no doctor JSON output recorded"
+    try:
+        payload = json.loads(doc)
+    except ValueError:
+        return "malformed JSON"
+    if not isinstance(payload, dict) or not payload:
+        return "empty JSON document"
+    if payload.get("schema") != "uaeg.doctor":
+        return "not a uaeg.doctor/v1 document (schema missing or wrong)"
+    if payload.get("schema_version") != 1:
+        return "unsupported schema_version"
+    checks = payload.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return "no checks recorded"
+    if any(not isinstance(c, dict) or c.get("status") not in ("PASS", "FAIL")
+           for c in checks):
+        return "check entries without a PASS/FAIL status"
+    summary = payload.get("summary")
+    if not isinstance(summary, dict) \
+            or not isinstance(summary.get("pass"), int) \
+            or not isinstance(summary.get("fail"), int):
+        return "no pass/fail summary counts"
+    failed = [c for c in checks if c.get("status") == "FAIL"]
+    if failed:
+        return f"{len(failed)} check(s) FAILED ({failed[0].get('name')})"
+    if summary.get("fail"):
+        return "summary reports failed checks"
+    return ""
+
+
 def evaluate(args) -> int:
     mdir = Path(args.metrics_dir)
     state = SoakState(Path(args.state_file))
@@ -1190,28 +1324,36 @@ def evaluate(args) -> int:
             failures.append(f"{bad} malformed evidence line(s) in "
                             f"{name}.jsonl - evidence must be clean")
 
-    # Explained downtime (F3B): RECORDED driver interruptions and recorded
-    # restart windows are legitimate coverage holes; anything else is an
-    # unexplained monitoring gap. A restart window explains at most
-    # RESTART_WINDOW_EXPLAIN_CAP_S of gap (see constant).
-    explained: list[tuple[float, float]] = []
+    # Explained downtime (F3B + A1): RECORDED driver interruptions and
+    # recorded restart windows are legitimate coverage holes; anything
+    # else is an unexplained monitoring gap. A restart window explains at
+    # most RESTART_WINDOW_EXPLAIN_CAP_S of gap (see constant). The
+    # intervals are MERGED into their union first (overlapping or
+    # adjacent ones collapse) so no second of downtime is ever counted
+    # twice, and every monitoring gap is judged by the UNEXPLAINED
+    # RESIDUAL - the portion of the gap the explained intervals actually
+    # cover - never by the mere existence of an overlap: a 60-minute gap
+    # containing 30 seconds of restart time is 59.5 minutes UNEXPLAINED.
+    explained_raw: list[tuple[float, float]] = []
     for iv in state.data.get("interruptions", []):
         try:
             ended = parse_ts(iv["ended_utc"])
-            explained.append((ended - float(iv["gap_seconds"]), ended))
+            explained_raw.append((ended - float(iv["gap_seconds"]), ended))
         except (KeyError, TypeError, ValueError):
             pass
     for e in restarts:
         g, r = e.get("gap_start"), e.get("recovered_at")
         if isinstance(g, (int, float)) and isinstance(r, (int, float)) \
                 and r > g:
-            explained.append((g, min(r, g + RESTART_WINDOW_EXPLAIN_CAP_S)))
+            explained_raw.append((g, min(r, g + RESTART_WINDOW_EXPLAIN_CAP_S)))
+    explained = _merge_intervals(explained_raw)
 
     def _explained_overlap(t0: float, t1: float) -> float:
         return sum(max(0.0, min(t1, r) - max(t0, g)) for g, r in explained)
 
-    def _in_explained(t0: float, t1: float) -> bool:
-        return any(g < t1 and r > t0 for g, r in explained)
+    def _unexplained_gap(t0: float, t1: float) -> float:
+        """A1: the portion of (t0, t1) NOT covered by explained downtime."""
+        return (t1 - t0) - _explained_overlap(t0, t1)
 
     # ---- F3A: workload attempts against the plan §2 rates. The
     # persisted counters are per WORKLOAD ATTEMPT (health probe, MCP
@@ -1275,31 +1417,63 @@ def evaluate(args) -> int:
                     failures.append(f"{name} metric coverage for {d}: "
                                     f"{got_d} samples, {req_d} required")
             d += dt.timedelta(days=1)
-        # unexplained gaps
+        # unexplained gaps (A1): a gap is judged by the UNEXPLAINED
+        # RESIDUAL after subtracting the overlap with the merged
+        # explained intervals - a 60-min gap holding 30 s of restart
+        # time has a 3570 s residual and still fails, never by the mere
+        # existence of an overlap.
         max_gap = MAX_GAP_INTERVALS * interval_s
-        worst_gap, worst_at = 0.0, None
+        worst_gap, worst_at, worst_total = 0.0, None, 0.0
         prev_t = pts[0]
         for t in pts[1:]:
-            if t - prev_t > max_gap and not _in_explained(prev_t, t) \
-                    and t - prev_t > worst_gap:
-                worst_gap, worst_at = t - prev_t, prev_t
+            if t - prev_t > max_gap:
+                residual = _unexplained_gap(prev_t, t)
+                if residual > max_gap and residual > worst_gap:
+                    worst_gap, worst_at = residual, prev_t
+                    worst_total = t - prev_t
             prev_t = t
         if worst_at is not None:
             failures.append(
                 f"unexplained {name} metric gap of {worst_gap:.0f}s after "
                 f"{dt.datetime.fromtimestamp(worst_at, dt.timezone.utc)}"
-                f" (maximum tolerated {max_gap}s; recorded driver "
-                "interruptions and restart windows are excluded)")
-        # the monitoring must start and end with the soak
-        if pts[0] - start > max_gap and not _in_explained(start, pts[0]):
+                f" (maximum tolerated {max_gap}s; total gap "
+                f"{worst_total:.0f}s; only recorded driver interruptions "
+                "and restart windows are excluded)")
+        # the monitoring must start and end with the soak (A1: judged by
+        # the unexplained residual of the lead/tail, same threshold)
+        if _unexplained_gap(start, pts[0]) > max_gap:
             failures.append(f"{name} monitoring started {pts[0] - start:.0f}s "
                            "after the soak began")
-        if end - pts[-1] > max_gap and not _in_explained(pts[-1], end):
+        if _unexplained_gap(pts[-1], end) > max_gap:
             failures.append(f"{name} monitoring ended {end - pts[-1]:.0f}s "
                             "before the soak deadline")
 
+    # ---- A6: storage metric completeness - a row missing any mandatory
+    # metric is not a valid storage sample: unavailable data (None) is
+    # evidence of a measurement failure, distinct from a legitimate
+    # zero value. Incomplete rows do not count toward storage coverage.
+    store_missing: dict[str, int] = {}
+    incomplete_rows = 0
+    for r in store:
+        miss = [f for f in STORAGE_REQUIRED_FIELDS if r.get(f) is None]
+        if miss:
+            incomplete_rows += 1
+            for f in miss:
+                store_missing[f] = store_missing.get(f, 0) + 1
+    if incomplete_rows:
+        detail = ", ".join(f"{f} missing in {store_missing[f]} sample(s)"
+                            for f in STORAGE_REQUIRED_FIELDS
+                            if f in store_missing)
+        failures.append(
+            f"storage metric completeness: {incomplete_rows} of "
+            f"{len(store)} sample(s) incomplete ({detail}) - incomplete "
+            "rows are not valid storage evidence")
+    store_complete = [r for r in store
+                      if all(r.get(f) is not None
+                             for f in STORAGE_REQUIRED_FIELDS)]
+
     _check_series_coverage("process", proc, METRIC_INTERVAL_S)
-    _check_series_coverage("storage", store, METRIC_INTERVAL_S)
+    _check_series_coverage("storage", store_complete, METRIC_INTERVAL_S)
     _check_series_coverage("health", health, HEALTH_INTERVAL_S)
 
     # ---- F3C: daily `uaeg doctor --json` snapshots - one per UTC
@@ -1324,11 +1498,18 @@ def evaluate(args) -> int:
             failures.append(f"no doctor snapshot for {d} - daily "
                             "`uaeg doctor --json` evidence is mandatory "
                             "(plan §3)")
-        else:
-            bad = [r for r in rows_d if r.get("rc") != 0]
-            if bad:
+            continue
+        for r in rows_d:
+            if r.get("rc") != 0:
                 failures.append(f"doctor snapshot for {d} exited "
-                                f"rc={bad[0].get('rc')}")
+                                f"rc={r.get('rc')}")
+                continue
+            problem = _doctor_evidence_problem(r.get("doctor"))
+            if problem:
+                # A5: rc=0 alone is not doctor evidence - the snapshot
+                # must be a complete, all-PASS uaeg.doctor/v1 document.
+                failures.append(f"doctor snapshot for {d} is not valid "
+                                f"doctor evidence: {problem}")
 
     # 1. RSS drift <= 20% from the day-1 baseline, measured over the
     #    timestamp-defined FINAL 24 HOURS of the soak (F7: the old
@@ -1383,7 +1564,8 @@ def evaluate(args) -> int:
                             f"second-half min {min(fd_pts[half:])})")
 
     # 3. DB size bounded by retention (last 7 days of the window).
-    db = [(t, r["db_bytes"]) for r in store
+    # A6: only COMPLETE storage samples participate.
+    db = [(t, r["db_bytes"]) for r in store_complete
           if r.get("db_bytes") and (t := _row_ts(r)) is not None]
     if db:
         cutoff = end - 7 * 86400
@@ -1396,14 +1578,16 @@ def evaluate(args) -> int:
 
     # 4a. Job storage within caps (plan §4.4); .truncated markers are
     # evidence the per-stream cap engaged (reported, not a failure).
-    jobs_bytes = [r.get("jobs_bytes") for r in store if r.get("jobs_bytes")]
+    # A6: only COMPLETE storage samples participate.
+    jobs_bytes = [r.get("jobs_bytes") for r in store_complete
+                  if r.get("jobs_bytes")]
     if jobs_bytes and max(jobs_bytes) > args.jobs_cap_bytes:
         failures.append(f"job artifact storage exceeded the cap "
                         f"(max {max(jobs_bytes)} > {args.jobs_cap_bytes} bytes)")
     # the marker count is a point-in-time gauge: report its PEAK over the
     # run (the number of .truncated files present at any one moment)
-    markers = max((r.get("jobs_truncated_markers") or 0 for r in store),
-                  default=0)
+    markers = max((r.get("jobs_truncated_markers") or 0
+                   for r in store_complete), default=0)
 
     # 4b. Error budget <= 0.1% excluding intentional error-path probes.
     # Denominator (closure fix S3): the driver's per-kind ATTEMPT counts,
@@ -1507,9 +1691,12 @@ def evaluate(args) -> int:
                     f"{dt.datetime.fromtimestamp(w1, dt.timezone.utc)}) - "
                     "an ordinary service restart is not an OS reboot "
                     "(plan §2)")
-        # active jobs present during >= 2 restart tests (plan §2)
+        # active jobs present during >= 2 restart tests (plan §2); A2:
+        # only CONFIRMED restarts (service-restart/os-reboot) are restart
+        # tests - outages and inconclusive identity events are not.
         with_jobs = sum(1 for evt in restarts
-                        if (evt.get("running_jobs_at_check") or 0) >= 1)
+                        if evt.get("type") in ("service-restart", "os-reboot")
+                        and (evt.get("running_jobs_at_check") or 0) >= 1)
         if with_jobs < 2:
             failures.append(
                 f"the restart tests exercised active jobs during only "
@@ -1552,17 +1739,51 @@ def evaluate(args) -> int:
                         "long-lived idle shell population never produced a "
                         "closure event (driver state or workload defect)")
 
+    # A4: complete-population evidence - the closure records must cover
+    # the plan §2 tracked idle population (LONG_IDLE_COUNT sessions), and
+    # every idle session STILL in the persisted registry at the end of
+    # the window must either be within its sweep budget (a recent
+    # generation awaiting its first sweep) or carry a closure event. One
+    # closure event for a single session is not complete evidence.
+    registry = state.data.get("long_shells") or []
+    closed_idle_sids = {e.get("sid") for e in idle_closures if e.get("sid")}
+    tracked_idle = closed_idle_sids | {
+        r.get("sid") for r in registry if r.get("kind") == "idle"}
+    if mcp_attempts > 0 and len(tracked_idle) < LONG_IDLE_COUNT:
+        failures.append(
+            f"idle-sweep evidence covers only {len(tracked_idle)} tracked "
+            f"idle session(s) - plan §2 requires the complete "
+            f"{LONG_IDLE_COUNT}-session idle population to be swept")
+    for r in registry:
+        if r.get("kind") != "idle" or r.get("sid") in closed_idle_sids:
+            continue
+        opened = r.get("opened_epoch")
+        if opened is None:
+            failures.append(f"tracked idle session {r.get('sid')} has no "
+                            "opened_epoch in the registry - incomplete "
+                            "idle-sweep evidence")
+            continue
+        if end - opened > SWEEP_BUDGET_S:
+            failures.append(
+                f"tracked idle session {r.get('sid')} was never swept - "
+                f"still open {(end - opened) / 3600:.1f} h after open "
+                f"(budget {SWEEP_BUDGET_S / 3600:.0f} h) and no closure "
+                "event exists")
+
     inter = state.data.get("interruptions", [])
     svc = sum(1 for e in restarts if e.get("type") == "service-restart")
     reboots = sum(1 for e in restarts if e.get("type") == "os-reboot")
+    outages = sum(1 for e in restarts if e.get("type") == "outage")
+    unknown_evts = sum(1 for e in restarts if e.get("type") == "unknown")
     print(f"duration          : {elapsed_days:.2f} days "
           f"({len(inter)} driver interruption(s))")
-    print(f"samples           : {len(proc)} process, {len(store)} storage, "
-          f"{len(health)} health")
+    print(f"samples           : {len(proc)} process, {len(store)} storage "
+          f"({len(store_complete)} complete), {len(health)} health")
     print(f"attempts          : {dict(sorted(counts.items()))} "
           f"(total {total_attempts})")
     print(f"restarts          : {len(restarts)} event(s) "
-          f"({svc} service, {reboots} os-reboot), "
+          f"({svc} service, {reboots} os-reboot, {outages} outage, "
+          f"{unknown_evts} unknown), "
           f"worst episode {worst_episode:.0f}s")
     print(f"doctor days       : {len(day_rows)} day(s) with snapshots, "
           f"{len(expected_days)} expected")
