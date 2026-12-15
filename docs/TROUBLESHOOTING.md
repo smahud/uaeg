@@ -24,9 +24,9 @@ uaeg doctor
 | Startup fails with an "invalid CIDR" / allowlist error | Invalid entry in `network.allowed_dashboard_cidrs` | [Section 1](#1-service-will-not-start) |
 | Database corrupt or unreadable | `serve` exits with code 2; `doctor` reports INTEGRITY CHECK FAILED | [Section 12](#12-database-corrupt-or-unreadable) |
 | `/healthz` unreachable | Service down, bind/firewall, TLS mismatch in probe | [Section 2](#2-healthz-unreachable) |
-| Agent gets `401 Unauthorized` | Revoked key, typo/truncated key, missing header | [Section 3](#3-agent-gets-401-unauthorized) |
+| Agent gets `401 Unauthorized` | Revoked key, typo/truncated key, missing credential — or a non-Bearer key presentation on a build older than the 2026-12-16 fix (K-1) | [Section 3](#3-agent-gets-401-unauthorized) |
 | Agent gets TLS/certificate errors | Self-signed cert, cert does not match host, expired cert, clock skew | [Section 4](#4-agent-gets-tls-errors) |
-| `tools/list` is empty / client sees no tools | Client is not sending the auth header (or is hitting the wrong URL) | [Section 5](#5-toolslist-is-empty-or-the-client-claims-no-tools) |
+| `tools/list` is empty / client sees no tools | Client is sending no credential, or is hitting the wrong URL | [Section 5](#5-toolslist-is-empty-or-the-client-claims-no-tools) |
 | PTY session not found after restart | Sessions are in-memory and die with the service | [Section 6](#6-pty-session-not-found-after-a-restart) |
 | Job status is `interrupted` | VPS rebooted, or service was SIGKILLed before exit was recorded | [Section 7](#7-job-says-interrupted) |
 | Dashboard unreachable | Bind address, LAN routing, CIDR allowlist, tunnel missing | [Section 8](#8-dashboard-unreachable) |
@@ -85,18 +85,27 @@ ss -ltnp | grep 3902
 
 ### 3. Agent gets `401 Unauthorized`
 
-**Diagnose:** auth is checked per request, so a `401` means the bearer secret did not match
-an active key.
+**Diagnose:** auth is checked per request, so a `401` means the presented secret did not
+match an active key.
 
 - **Revoked key:** `uaeg keys list` — is the key's status `active`? Revoked keys fail
   instantly.
 - **Typo or truncation:** secrets are 48 characters starting with `uaeg_`. Check the client
-  config for truncation, surrounding quotes, or a duplicated `Bearer Bearer` prefix. The
-  header must be exactly `Authorization: Bearer uaeg_...`.
+  config for truncation or surrounding quotes.
+- **Wrong presentation for an OLD server version (fixed 2026-12-16, finding K-1):**
+  versions before the key-acceptance fix accepted the key ONLY as the literal
+  `Authorization: Bearer uaeg_...` header. If your deployment still runs an older
+  build, a client that sends the key as `Authorization: <key>` (no scheme), a doubled
+  `Bearer Bearer <key>`, an `X-API-Key`/`API-Key` header, HTTP Basic with the key as
+  username (or `https://<key>@host/mcp` userinfo), or a `?key=`/`?api_key=`/`?token=`
+  query parameter gets `401` even though the key, endpoint and TLS are all correct.
+  Update UAEG to the fixed build — the already-generated keys work unchanged
+  (see [USAGE.md](./USAGE.md) for the accepted forms and the
+  [fix report](../report/KEY_ACCEPTANCE_FIX_2026-12-16.md)).
 - **Prefix instead of secret:** the value shown by `uaeg keys list` is a prefix for
   identification, never the secret. If you lost the secret, `uaeg keys rotate <KEY_ID>`
   and update the client.
-- **Client not sending the header at all:** see [Section 5](#5-toolslist-is-empty-or-the-client-claims-no-tools).
+- **Client not sending any credential at all:** see [Section 5](#5-toolslist-is-empty-or-the-client-claims-no-tools).
 - **Clock (rare):** UAEG keys do not expire, but a badly skewed VPS clock breaks TLS before
   auth is even reached and corrupts audit timestamps. Check `timedatectl` and NTP sync
   (`timedatectl timesync-status`) if requests fail in confusing ways.
@@ -133,15 +142,21 @@ mismatch, or expired certificate. `uaeg doctor` prints subject, SAN, and expiry 
 
 ### 5. `tools/list` is empty or the client claims no tools
 
-**Diagnose:** the most common cause is a client that cannot send custom headers — without
-`Authorization`, every request is rejected with `401`, and some clients report this as "no
+**Diagnose:** the most common cause is a client that sends no credential at all — without
+the agent key, every request is rejected with `401`, and some clients report this as "no
 tools" rather than as an auth failure. Verify the client is configured for:
 
 1. a **remote/Streamable HTTP** MCP server (not stdio) at `https://HOST:3902/mcp`,
-2. a custom header `Authorization: Bearer <UAEG_AGENT_KEY>`.
+2. the agent key as the credential — since the 2026-12-16 key-acceptance fix (K-1) any
+   standard form works: `Authorization: Bearer <key>` (recommended), the raw token in
+   `Authorization`, `X-API-Key`/`API-Key`, HTTP Basic with the key as username, URL
+   userinfo, or `?key=`/`?api_key=`/`?token=` query parameters (see
+   [USAGE.md](./USAGE.md)). On builds before that fix only the literal
+   `Authorization: Bearer <key>` header was accepted.
 
-**Fix:** reconfigure the client. If the platform offers no way to add external MCP servers
-with custom headers, it is unsupported — record it as such (FR-006, [AT-19](./ACCEPTANCE.md)).
+**Fix:** reconfigure the client, or update UAEG to the fixed build when the client cannot
+be changed. If the platform offers no way to add external MCP servers with any credential,
+it is unsupported — record it as such (FR-006, [AT-19](./ACCEPTANCE.md)).
 While iterating, `uaeg keys list` shows whether `LAST USED` moves: if it never does, your
 requests are not reaching auth at all (wrong URL/port).
 
