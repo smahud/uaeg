@@ -833,7 +833,7 @@ prune_backups() {  # keep the newest $KEEP_BACKUPS upgrade dirs (always >= 1:
   while IFS= read -r old; do
     warn "retention: removing old backup $old (keep=$keep)"
     safe_rm "$old"
-  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | sort -r | tail -n +$((keep + 1)))
+  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | LC_ALL=C sort -r | tail -n +$((keep + 1)))
   # S7 (audit 2026-12-12): the full app/ copy is retained ONLY in the
   # NEWEST backup (a matched app+data+config pair for `--rollback`);
   # older backups are data+config only - keeping app/ in every backup
@@ -910,7 +910,7 @@ latest_backup_dir() {
       printf '%s\n' "$d"
       return 0
     fi
-  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | sort -r)
+  done < <(find "$BACKUP_ROOT" -maxdepth 1 -name 'upgrade-*' -type d 2>/dev/null | LC_ALL=C sort -r)
   return 0
 }
 
@@ -1619,7 +1619,7 @@ run_rollback() {
   elif [[ ! -d "$target" ]]; then
     # allow a timestamp prefix or a bare dir name
     target="$BACKUP_ROOT/upgrade-${target#upgrade-}"
-    [[ -d "$target" ]] || target="$(find "$BACKUP_ROOT" -maxdepth 1 -name "upgrade-*$(basename "$ROLLBACK_TARGET")*" -type d 2>/dev/null | sort -r | sed -n 1p)"
+    [[ -d "$target" ]] || target="$(find "$BACKUP_ROOT" -maxdepth 1 -name "upgrade-*$(basename "$ROLLBACK_TARGET")*" -type d 2>/dev/null | LC_ALL=C sort -r | sed -n 1p)"
     [[ -n "$target" && -d "$target" ]] || die "backup not found for '$ROLLBACK_TARGET' (see: ls $BACKUP_ROOT)"
   fi
   # P2-6: an explicitly named (or latest-selected) backup must ALSO be

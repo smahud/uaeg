@@ -32,6 +32,7 @@ uaeg doctor
 | Dashboard unreachable | Bind address, LAN routing, CIDR allowlist, tunnel missing | [Section 8](#8-dashboard-unreachable) |
 | `install.sh --repair` exits with `REFUSING to deploy OLDER source` (exit 5) or `CONFIG_INCOMPATIBLE` | The source tree is older than / schema-incompatible with the installed application — the v0.4.1 pre-mutation guard (2026-11-08 incident class) | [Section 13](#13-installsh---repair-refused-older-source--exit-5--or-config_incompatible) |
 | `uaeg update` answers `invalid choice: 'update'` — or `install.sh update` answers `unknown option: update` | The installed application (or that installer file) predates the command: `update`/`repair`/`rollback` arrived with v1.1.0, the `install.sh update` entrypoint with the 2026-12-16 fix | [Section 14](#14-uaeg-update--invalid-choice-or-installsh-update--unknown-option) |
+| In-place update/repair aborts with `comm: ... not in sorted order` (or the localized `berkas ... tidak terurut`) right after `installing application to /opt/uaeg`, then rolls back | The stale-file prune ran `comm` under a non-C operator locale (2026-12-16 incident, fixed in v1.1.3) | [Section 15](#15-installsh-updaterepair-aborts-with-comm--not-in-sorted-order-and-rolls-back) |
 | Port already in use | Another process holds 3902/3903 | [Section 9](#9-port-already-in-use) |
 | Disk filling up | Large job output files under `/var/lib/uaeg/jobs/` | [Section 10](#10-disk-space-from-job-output-files) |
 | UAEG itself is gone/broken | Agent used root to stop or damage it | [Section 11](#11-the-agent-stopped-or-damaged-uaeg) |
@@ -391,6 +392,48 @@ curl -fsSLO https://github.com/smahud/uaeg/releases/latest/download/install.sh
 curl -fsSLO https://github.com/smahud/uaeg/releases/latest/download/install.sh.sha256
 sha256sum -c install.sh.sha256 && sudo bash install.sh
 ```
+
+### 15. `install.sh update/--repair` aborts with `comm: ... not in sorted order` and rolls back
+
+The upgrade aborted itself — the host is healthy and **nothing was lost**
+(backup restored, service restarted; that is the rollback design working).
+The signature of this incident class on the transcript:
+
+```
+==> installing application to /opt/uaeg
+comm: berkas 1 ada dalam keadaan tidak terurut      ("file 1 is not in sorted order")
+comm: berkas 2 ada dalam keadaan tidak terurut
+comm: input is not in sorted order
+WARNING: installation failed - rolling back to the previous working state
+==> restored previous application files
+```
+
+**Cause:** the stale-file prune compared its two file lists with `comm`,
+which uses the **operator's locale collating sequence** (not byte order),
+while the lists were byte-ordered (`LC_ALL=C sort`). Under every non-C
+UTF-8 locale (Indonesian, English, ... included) the two orders disagree
+for mixed-case paths such as `./README.md` vs `./docs/`, so `comm`
+diagnosed both lists as unsorted, exited 1, and `set -e -o pipefail`
+escalated that into a failed installation → rollback. Any `LANG`/`LC_ALL`
+with a linguistic collation triggers it; `LC_ALL=C` masks it.
+
+**Fix — v1.1.3 (2026-12-16):** the prune no longer depends on `comm`'s
+collation at all (awk set difference; `LC_ALL=C`-pinned `comm` only as the
+awk-less fallback, plus a fail-closed guard for an empty source list).
+Update from a refreshed checkout:
+
+```bash
+cd ~/uaeg
+git pull origin main            # the checkout now carries the v1.1.3 fix
+sudo bash install.sh update     # same flow, data preserved, now locale-proof
+uaeg version                    # -> 1.1.3
+```
+
+To merely CONFIRM the diagnosis on the old installer without upgrading:
+`sudo LC_ALL=C bash install.sh update` succeeds on the affected
+pre-v1.1.3 file (locale pinned for that one run) — which itself proves the
+locale was the trigger. Evidence chain and root-cause analysis:
+[report/STALE_PRUNE_LOCALE_FIX_2026-12-16.md](../report/STALE_PRUNE_LOCALE_FIX_2026-12-16.md).
 
 ## `uaeg doctor` walkthrough
 

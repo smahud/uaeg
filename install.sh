@@ -102,7 +102,7 @@ APP_BACKUP=""
 CONFIG_BACKUP=""
 # Release this installer belongs to (used for standalone bootstrap, FR-002).
 # Override the source version at runtime with: --version X.Y.Z or UAEG_VERSION=X.Y.Z
-UAEG_RELEASE_VERSION="1.1.2"
+UAEG_RELEASE_VERSION="1.1.3"
 FETCH_VERSION=""
 
 # ----------------------------------------------------------------------
@@ -1870,10 +1870,39 @@ _prune_exclude "$CONFIG_DIR"
 ( cd "$INSTALL_DIR" && find . -type f \
     ! -path './.venv/*' ! -name '.uaeg-installed' "${PRUNE_EXCLUDES[@]}" \
     | LC_ALL=C sort ) > "$LIST_DIR/have"
-# stale = present in the installation, absent from the new source
-comm -13 "$LIST_DIR/keep" "$LIST_DIR/have" | while IFS= read -r stale; do
+# stale = present in the installation, absent from the new source.
+#
+# R1 (2026-12-16 live incident, Debian 13 / id_ID.UTF-8): this set
+# difference used `comm -13`. `comm` compares lines with the COLLATING
+# SEQUENCE OF ITS OWN LOCALE (strcoll) - while both lists above are
+# byte-ordered (`LC_ALL=C sort`). For every non-C UTF-8 locale those two
+# orders DISAGREE (bytewise "./README.md" < "./docs/" while collated
+# "./docs/" < "./README.md"), so comm diagnosed "berkas 1/2 ada dalam
+# keadaan tidak terurut" + "input is not in sorted order", exited 1, and
+# `set -e -o pipefail` turned the prune step into a failed installation ->
+# full rollback on a healthy host. Two independent hardenings:
+#   (1) the difference is computed with awk: no sorted-input requirement
+#       and no collation, so no operator locale can break the prune;
+#   (2) the awk-less fallback re-sorts BOTH lists under LC_ALL=C and runs
+#       comm itself under LC_ALL=C (byte collation == byte sort == safe).
+# Fail-closed guard first: an EMPTY `keep` list would mark EVERY installed
+# file stale - a broken/empty source checkout must never prune the live
+# installation away.
+if [[ ! -s "$LIST_DIR/keep" ]]; then
+  die "internal error: the staged source file list is empty - refusing to prune (every installed file would look stale). Inspect the source checkout at $SCRIPT_DIR and re-run."
+fi
+STALE_LIST="$LIST_DIR/stale"
+if command -v awk >/dev/null 2>&1; then
+  awk 'FILENAME == ARGV[1] { seen[$0] = 1; next } !($0 in seen)' \
+    "$LIST_DIR/keep" "$LIST_DIR/have" > "$STALE_LIST"
+else
+  LC_ALL=C sort -o "$LIST_DIR/keep" "$LIST_DIR/keep"
+  LC_ALL=C sort -o "$LIST_DIR/have" "$LIST_DIR/have"
+  LC_ALL=C comm -13 "$LIST_DIR/keep" "$LIST_DIR/have" > "$STALE_LIST"
+fi
+while IFS= read -r stale; do
   rm -f "$INSTALL_DIR/$stale"
-done
+done < "$STALE_LIST"
 rm -rf "$LIST_DIR"
 # overlay (the venv, config and data are never part of the source tree)
 tar -C "$STAGE_DIR" -cf - . | tar -C "$INSTALL_DIR" -xf -

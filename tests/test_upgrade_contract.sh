@@ -371,7 +371,7 @@ assert_eq "$(installed_version)" "9.9.9" "T-05 versi sekarang 9.9.9"
 assert_eq "$(db_keys)" "$KEYS_BEFORE" "T-05 kunci agent identik (key_id+status)"
 assert_eq "$(db_check)" "ok" "T-05 integritas DB ok"
 assert_eq "$(cfg_field "cfg['dashboard']['port']")" "3954" "T-05 config operator dipertahankan (port 3954)"
-LATEST="$(ls -1d "$BACKUPS"/upgrade-* | sort | tail -1)"
+LATEST="$(ls -1d "$BACKUPS"/upgrade-* | LC_ALL=C sort | tail -1)"
 assert_file "$LATEST/RECORD.json" "T-05 RECORD.json ada"
 assert_file "$LATEST/before-state.json" "T-05 before-state.json ada (bukti audit)"
 assert_file "$LATEST/after-state.json" "T-05 after-state.json ada (bukti audit)"
@@ -400,7 +400,7 @@ assert_eq "$(backup_count)" "4" "T-06 backup keempat dibuat (T-13+T-14+T-05+T-06
 # ----------------------------------------------------------------------
 t "T-07: bukti smoke test / healthz tercatat (U-4)"
 # ----------------------------------------------------------------------
-LATEST="$(ls -1d "$BACKUPS"/upgrade-* | sort | tail -1)"
+LATEST="$(ls -1d "$BACKUPS"/upgrade-* | LC_ALL=C sort | tail -1)"
 assert_file "$LATEST/smoke-serve.log" "T-07 smoke-serve.log ada"
 assert_in "$LOG" "smoke test" "T-07 output menyebut smoke test"
 
@@ -419,7 +419,7 @@ assert_eq "$(db_check)" "ok" "T-08 integritas DB ok"
 assert_eq "$(cfg_field "cfg['dashboard']['port']")" "3954" "T-08 config tetap 3954"
 assert_eq "$(latest_record result)" "rolled-back" "T-08 RECORD result=rolled-back"
 assert_in "$LOG" "rollback verified" "T-08 rollback diverifikasi ulang (app lama hidup)"
-LATEST="$(ls -1d "$BACKUPS"/upgrade-* | sort | tail -1)"
+LATEST="$(ls -1d "$BACKUPS"/upgrade-* | LC_ALL=C sort | tail -1)"
 assert_file "$LATEST/app" "T-08 backup app/ dipertahankan untuk pemulihan manual"
 
 # ----------------------------------------------------------------------
@@ -455,7 +455,7 @@ while IFS= read -r f; do
   if grep -qF "$SECRET_A" "$f" 2>/dev/null; then LEAK=1; no "T-11 rahasia ditemukan di $f"; fi
 done < <(find "$BACKUPS" -name '*.json' -o -name '*.log' 2>/dev/null)
 [[ $LEAK -eq 0 ]] && ok "T-11 secret key tidak muncul di log/RECORD manapun"
-LATEST="$(ls -1d "$BACKUPS"/upgrade-* | sort | tail -1)"
+LATEST="$(ls -1d "$BACKUPS"/upgrade-* | LC_ALL=C sort | tail -1)"
 if grep -q '"verifier"' "$LATEST/before-state.json" 2>/dev/null; then
   no "T-11 before-state.json memuat verifier!"
 else
@@ -1360,7 +1360,7 @@ assert_eq "$(sha256sum "$OPERATOR_UNI/install.sh" | awk '{print $1}')" "$UNI_SHA
 # ada satu byte pun berubah.
 # ----------------------------------------------------------------------
 tree_hash() {  # deterministic content hash of the installed app tree
-  ( cd "$1" && find . -type f ! -path './.venv/*' -print0 | sort -z \
+  ( cd "$1" && find . -type f ! -path './.venv/*' -print0 | LC_ALL=C sort -z \
       | xargs -0 sha256sum | sha256sum | awk '{print $1}' )
 }
 
