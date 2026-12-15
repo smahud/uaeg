@@ -30,9 +30,10 @@ CI release gates (ShellCheck / ruff / pip-audit). The repository carries its own
 > - Optional "restricted paths" are **advisory rules communicated to the agent — they are not
 >   a security boundary.** A root shell can bypass them trivially (FR-014).
 > - The dashboard has a **native password login** (since v0.3.0). Set the password with
->   `sudo uaeg pass`; until then it runs in legacy unauthenticated mode and MUST stay on a
->   private bind. A public (`0.0.0.0`) dashboard bind requires a password AND HTTPS, or the
->   service refuses to start (fail closed).
+>   `sudo uaeg pass`. Since the 2026-12-13 audit, ANY non-loopback bind requires a password
+>   (or the explicit, discouraged `dashboard.allow_lan_no_password` opt-out) or the service
+>   refuses to start — fail closed. A public (`0.0.0.0`) dashboard bind additionally requires
+>   HTTPS. Loopback remains passwordless until configured.
 > - An agent can stop UAEG itself, rewrite firewall rules, or destroy the operating system.
 >   A provider console and snapshots are the recovery path (FR-020).
 >
@@ -276,10 +277,11 @@ keep running on the platform. The agent must explicitly call UAEG tools for VPS 
 ## Security and limitations
 
 UAEG is deliberately a power tool with a thin safety story: authenticated agents get root
-and soft restrictions are advisory. The dashboard is password-protected once `uaeg pass`
-has been run; without a password it must stay on a private bind (legacy mode). Before
-deploying, read [docs/SECURITY.md](docs/SECURITY.md) (threat model and hardening) and
-[docs/LIMITATIONS.md](docs/LIMITATIONS.md) (known limitations, out of scope).
+and soft restrictions are advisory. Since the 2026-12-13 audit, every non-loopback
+dashboard bind requires a password (`sudo uaeg pass`) or the explicit, discouraged
+`dashboard.allow_lan_no_password` opt-out — the service refuses to start otherwise.
+Before deploying, read [docs/SECURITY.md](docs/SECURITY.md) (threat model and hardening)
+and [docs/LIMITATIONS.md](docs/LIMITATIONS.md) (known limitations, out of scope).
 
 ## License
 

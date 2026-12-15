@@ -17,13 +17,15 @@ There is exactly **one process**: the systemd service `uaeg` (`/etc/systemd/syst
 privileges (FR-010, FR-013). That single asyncio process runs two listeners:
 
 - **MCP listener** — public HTTPS (default `0.0.0.0:3902`), endpoint `/mcp`, built on the
-  official MCP SDK (`mcp==1.27.0`) using the Streamable HTTP transport with JSON responses
+  official MCP SDK (`mcp==1.30.0`, security-pinned 2026-12-13) using the Streamable HTTP transport with JSON responses
   and stateful sessions. TLS is mandatory (certbot / manual / self-signed). Every request
   passes bearer authentication.
 - **Dashboard listener** — private HTTP(S) (default `127.0.0.1:3903`). Since v0.3.0 it
   has native password login (scrypt hash + server-side sessions + CSRF, `uaeg pass`);
   reachability is additionally controlled by bind address plus an optional CIDR allowlist.
-  A wildcard bind is refused unless a password exists AND HTTPS is enabled (FR-015, FR-018).
+  Any non-loopback bind requires a password (or the explicit, discouraged
+  `dashboard.allow_lan_no_password` opt-out) or the service refuses to start; a wildcard
+  bind additionally requires `dashboard.tls` (FR-015, FR-018; 2026-12-13 audit F1).
 
 Both listeners share one runtime: the configuration, the SQLite store, the job manager, the
 PTY session manager, and the audit log. Sharing the runtime is what makes the dashboard a
@@ -194,8 +196,9 @@ and state in `/var/lib/uaeg` (FR-019) means:
 
 ## Dependencies
 
-Runtime dependencies are exactly three, pinned in `pyproject.toml`: `mcp==1.27.0`,
-`starlette==0.50.0`, `uvicorn==0.44.0`. Storage is stdlib `sqlite3` (WAL). Python 3.11+
+Runtime dependencies are exactly three, pinned in `pyproject.toml`: `mcp==1.30.0`,
+`starlette==1.3.1`, `uvicorn==0.44.0` (the mcp/starlette bumps are the 2026-12-13
+security remediation - see the pin comments in `pyproject.toml`). Storage is stdlib `sqlite3` (WAL). Python 3.11+
 (Debian 13 ships 3.13). There is no message broker, no container requirement, and no
 external control plane — the PRD's "no unnecessary infrastructure" rule is enforced by the
 dependency list.

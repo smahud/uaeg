@@ -59,6 +59,8 @@ Defaults shown; the config file needs only the keys you want to change.
     "job_retention_days": 14,
     "job_retention_count": 400,
     "max_total_job_bytes": 4294967296,
+    "session_idle_timeout_s": 86400,
+    "row_retention_days": 90,
     "pty_buffer_bytes": 262144,
     "restricted_paths": []
   },
@@ -91,6 +93,8 @@ Defaults shown; the config file needs only the keys you want to change.
 | `exec.job_retention_days` | integer | `14` | Age cutoff (days) for finalized job artifact directories, enforced by the retention pass that now runs at startup AND periodically (hourly) while the service runs — a long-lived server stays storage-bounded without a restart. Old configs without the field get the default |
 | `exec.job_retention_count` | integer | `400` | Maximum retained FINALIZED job directories (oldest removed beyond the cap). Running jobs are never touched. Old configs without the field get the default |
 | `exec.max_total_job_bytes` | integer | `4294967296` | Total-size ceiling (bytes) for job artifact storage: oldest finalized directories are removed until the total is under the cap; if running jobs alone exceed it, a loud warning is logged (they are never deleted). Old configs without the field get the default |
+| `exec.session_idle_timeout_s` | integer | `86400` | PTY sessions idle (no agent input or output reads) beyond this many seconds are closed by the hourly retention pass (P2-3). The server-side idle clock uses the monotonic domain and is refreshed ONLY by agent-side activity, never by child output. `0` disables the sweep. Old configs without the field get the default |
+| `exec.row_retention_days` | integer | `90` | Finalized job/session DB rows older than this many days are deleted by the hourly pass (P3-1; artifacts are governed by the job retention knobs). `0` disables row pruning. Old configs without the field get the default |
 | `exec.pty_buffer_bytes` | integer | `262144` | Per-session PTY output ring buffer (bytes) |
 | `exec.restricted_paths` | array | `[]` | Advisory restricted directories, communicated via `server_info` — **not a security boundary** (FR-014) |
 | `network.allowed_dashboard_cidrs` | array \| null | `null` | Optional CIDR allowlist for dashboard requests (e.g. `"192.168.1.0/24"`, `"10.0.0.0/8"`). Since 0.2.0 entries are validated at startup and an invalid entry refuses to start (fail closed); `null` disables the feature |
