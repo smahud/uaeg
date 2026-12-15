@@ -140,6 +140,45 @@ def test_ghost_flags_are_not_options(tmp_path, ghost):
     assert "must run as root" not in proc.stderr
 
 
+# ----------------------------------------------------------------------
+# Update entrypoints (2026-12-16, U-2): `install.sh update` was rejected
+# with "ERROR: unknown option: update" — the operator-natural update
+# command did not exist. Lock the accepted word/flag forms, the help
+# advertising, and the not-installed exit code.
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize("entry", ["update", "upgrade", "--update", "--upgrade"])
+def test_update_entrypoint_word_and_flag_accepted(patched_installer, tmp_path, entry):
+    """`install.sh update` (and its alias/flag forms) must parse and reach
+    the dispatch — on a host with no installation it exits 3 with the
+    nothing-to-update guidance, never 'unknown option'."""
+    proc = subprocess.run(
+        ["bash", str(patched_installer), entry],
+        capture_output=True, text=True, timeout=120, cwd=str(tmp_path),
+    )
+    assert proc.returncode == 3, proc.stderr
+    assert "unknown option" not in (proc.stderr + proc.stdout)
+    assert "nothing to update" in _clean(proc.stdout)
+    assert "sudo bash install.sh" in _clean(proc.stdout)
+
+
+def test_update_word_with_config_flags_rejected(tmp_path):
+    """Configuration flags never ride along the update mode (the in-place
+    update path preserves the existing configuration)."""
+    proc = run_installer("update", "--port", "3902", cwd=tmp_path)
+    assert proc.returncode != 0
+    assert "apply to the install flow" in _clean(proc.stderr)
+    assert "must run as root" not in _clean(proc.stderr)
+
+
+def test_help_advertises_the_update_entrypoint():
+    proc = run_installer("--help")
+    assert proc.returncode == 0
+    assert "update | upgrade" in proc.stdout
+    # the two routing semantics must be stated in the help itself
+    assert "IN-PLACE upgrade from THIS" in proc.stdout
+    assert "verified release channel" in proc.stdout
+
+
 def test_help_advertises_canonical_tls_interface():
     proc = run_installer("--help")
     assert proc.returncode == 0
@@ -342,6 +381,7 @@ def test_parser_exposes_canonical_option_set():
     options = _parser_options()
     expected = {
         "--start", "--stop", "--restart", "--status", "--check", "--dry-run",
+        "--update", "--upgrade",
         "--rollback", "--repair", "--port", "--dashboard-port",
         "--dashboard-bind", "--domain", "--public-ip", "--cert", "--key",
         "--self-signed", "--data-dir", "--config-dir", "--install-dir",

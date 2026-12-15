@@ -1468,6 +1468,71 @@ assert_in "$LOG" "preflight: existing configuration accepted by the staged schem
 assert_eq "$(installed_version)" "$REPO_VERSION" "T-57 versi $REPO_VERSION"
 assert_in "$CONFIG/config.json" "\"tls\"" "T-57 konfigurasi tetap membawa dashboard.tls (skema benar yang menulis)"
 
+# ----------------------------------------------------------------------
+# T-58 .. T-61 — update-entrypoint fix (2026-12-16, U-2): the operator's
+# `./install.sh update` died with "ERROR: unknown option: update" and the
+# pre-v1.1.0 installed CLI answered `uaeg update` with "invalid choice".
+# The update word/flag now routes: full source checkout -> guarded in-place
+# upgrade from THIS tree; standalone installer -> the verified release
+# channel (identical to the bare invocation); nothing installed -> exit 3.
+# ----------------------------------------------------------------------
+t "T-58: install.sh update (kata) — installer standalone -> kanal terverifikasi"
+# ----------------------------------------------------------------------
+WORK_M="$BASE/work-m"; REMOTE_M="$BASE/remote-m.git"; GIT_M_DIR="$BASE/gitm"
+make_source "$WORK_M" "25.0.0"
+git init --bare -q "$REMOTE_M"
+make_release_repo_uni "$GIT_M_DIR" "$REMOTE_M" "25.0.0"
+make_release "$WORK_M" "25.0.0"
+set_latest_tag "25.0.0"
+export UAEG_REPO_URL="$REMOTE_M"
+printf 'y\n' | bash "$OPERATOR_UNI/install.sh" update > "$LOG" 2>&1
+RUN_RC=$?
+assert_rc 0 "T-58 update (kata) via kanal terverifikasi rc=0"
+assert_eq "$(installed_version)" "25.0.0" "T-58 versi sekarang 25.0.0"
+assert_in "$LOG" "existing installation detected - safe upgrade via the verified release channel" "T-58 routing pesan kanal terverifikasi"
+assert_eq "$(sha256sum "$OPERATOR_UNI/install.sh" | awk '{print $1}')" "$UNI_SHA" \
+  "T-58 SHA-256 install.sh operator MASIH identik"
+
+# ----------------------------------------------------------------------
+t "T-59: install.sh update — checkout sumber -> upgrade IN-PLACE dari tree INI"
+# ----------------------------------------------------------------------
+KEYS_BEFORE_UPDATE="$(db_keys)"
+CFG_PORT_BEFORE="$(cfg_field "cfg['dashboard']['port']")"
+WORK_N="$BASE/work-n"
+make_source "$WORK_N" "26.0.0"
+run "$LOG" bash "$WORK_N/install-test.sh" update \
+  --install-dir "$INSTALL" --config-dir "$CONFIG" --data-dir "$DATA" \
+  --no-service --yes
+assert_rc 0 "T-59 update dari checkout rc=0"
+assert_eq "$(installed_version)" "26.0.0" "T-59 versi sekarang 26.0.0 (tree lokal dideploy)"
+assert_eq "$(db_keys)" "$KEYS_BEFORE_UPDATE" "T-59 kunci agent identik (data dipertahankan)"
+assert_eq "$(cfg_field "cfg['dashboard']['port']")" "$CFG_PORT_BEFORE" "T-59 config operator dipertahankan"
+assert_eq "$(db_check)" "ok" "T-59 integritas DB ok"
+assert_in "$LOG" "upgrading IN PLACE from this source checkout" "T-59 routing pesan in-place"
+
+# ----------------------------------------------------------------------
+t "T-60: update dari checkout LAMA atas instalasi BARU -> tolak exit 5 (nol mutasi)"
+# ----------------------------------------------------------------------
+WORK_O="$BASE/work-o"
+make_source "$WORK_O" "9.9.9"
+run "$LOG" bash "$WORK_O/install-test.sh" update \
+  --install-dir "$INSTALL" --config-dir "$CONFIG" --data-dir "$DATA" \
+  --no-service --yes
+assert_rc 5 "T-60 rc=5 (sumber lama ditolak)"
+assert_eq "$(installed_version)" "26.0.0" "T-60 versi tetap 26.0.0 (tidak ada mutasi)"
+
+# ----------------------------------------------------------------------
+t "T-61: update tanpa instalasi -> exit 3 + panduan fresh install"
+# ----------------------------------------------------------------------
+rm -f "$TESTBIN/uaeg"   # lepas detektor tautan sistem untuk tes ini
+run "$LOG" bash "$SRC/install-test.sh" update \
+  --install-dir "$BASE/noinstall2" --config-dir "$BASE/noconfig2" \
+  --data-dir "$BASE/nodata2" --no-service
+assert_rc 3 "T-61 rc=3 (tidak ada instalasi)"
+assert_in "$LOG" "nothing to update" "T-61 pesan 'nothing to update'"
+assert_in "$LOG" "sudo bash install.sh --domain" "T-61 panduan fresh install"
+ln -sf "$VENV_UAEG" "$TESTBIN/uaeg"   # pulihkan detektor tautan sistem
+
 # matikan server rilis yang dinyalakan lagi di T-39
 kill "$RELSRV_PID" 2>/dev/null || true
 

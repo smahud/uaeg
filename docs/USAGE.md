@@ -299,6 +299,16 @@ Exit codes of the delegated operations are propagated unchanged from the trusted
 (0 ok, 1 error, 2 rolled back, 3 not installed, 5 downgrade refused); CLI-level failures
 use the documented table below.
 
+> **Updating when no signed release exists yet** (e.g. straight after a fix lands on
+> `main`): the verified channel only deploys signed releases, so `uaeg update` will
+> report "no update available" until the owner publishes one. To update the
+> installation from a git checkout instead: `cd ~/uaeg && git pull origin main &&
+> sudo bash install.sh update` — a guarded in-place upgrade from that tree (keys,
+> database, password, TLS and config preserved; older tree refused, exit 5). If the
+> installed CLI answers `uaeg update` with "invalid choice", the installation predates
+> v1.1.0 — the same checkout update is the recovery
+> ([TROUBLESHOOTING.md §14](./TROUBLESHOOTING.md#14-uaeg-update--invalid-choice-or-installsh-update--unknown-option)).
+
 ### Exit codes
 
 | Code | Meaning (operations commands; legacy commands keep 0/1/2) |

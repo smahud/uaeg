@@ -31,6 +31,7 @@ uaeg doctor
 | Job status is `interrupted` | VPS rebooted, or service was SIGKILLed before exit was recorded | [Section 7](#7-job-says-interrupted) |
 | Dashboard unreachable | Bind address, LAN routing, CIDR allowlist, tunnel missing | [Section 8](#8-dashboard-unreachable) |
 | `install.sh --repair` exits with `REFUSING to deploy OLDER source` (exit 5) or `CONFIG_INCOMPATIBLE` | The source tree is older than / schema-incompatible with the installed application — the v0.4.1 pre-mutation guard (2026-11-08 incident class) | [Section 13](#13-installsh---repair-refused-older-source--exit-5--or-config_incompatible) |
+| `uaeg update` answers `invalid choice: 'update'` — or `install.sh update` answers `unknown option: update` | The installed application (or that installer file) predates the command: `update`/`repair`/`rollback` arrived with v1.1.0, the `install.sh update` entrypoint with the 2026-12-16 fix | [Section 14](#14-uaeg-update--invalid-choice-or-installsh-update--unknown-option) |
 | Port already in use | Another process holds 3902/3903 | [Section 9](#9-port-already-in-use) |
 | Disk filling up | Large job output files under `/var/lib/uaeg/jobs/` | [Section 10](#10-disk-space-from-job-output-files) |
 | UAEG itself is gone/broken | Agent used root to stop or damage it | [Section 11](#11-the-agent-stopped-or-damaged-uaeg) |
@@ -354,6 +355,42 @@ sudo bash upgrade.sh --version X.Y.Z --allow-downgrade
 A schema-INCOMPATIBLE downgrade additionally requires reconciling the
 configuration by hand first (back it up, remove fields the target version does
 not know) — the installer never edits the existing configuration for you.
+
+### 14. `uaeg update` → "invalid choice" — or `install.sh update` → "unknown option"
+
+The commands exist in the current tree but the **running copy is older**:
+
+- `uaeg: error: argument command: invalid choice: 'update'` — the installed
+  application predates v1.1.0 (when `update` / `repair` / `rollback` / `service`
+  entered the CLI); nothing is wrong with the key, the endpoint or the service.
+- `ERROR: unknown option: update (see --help)` — that `install.sh` file
+  predates the 2026-12-16 update-entrypoint fix (only `--start/--stop/...`
+  flags were recognized).
+
+**Fix — update the installation from a refreshed source checkout** (the
+verified channel only deploys signed releases, which may not include the fix
+yet):
+
+```bash
+cd ~/uaeg
+git pull origin main            # the checkout that already carries the fix
+sudo bash install.sh update     # guarded in-place upgrade, data preserved
+uaeg version                    # now reports the checkout's version
+uaeg update --check             # the command now exists
+```
+
+`sudo bash install.sh update` from a checkout deploys **that tree** in place:
+keys, the database, the dashboard password, the TLS material and the
+configuration are preserved; an older tree is refused (exit 5); see
+[UPGRADE_AND_ROLLBACK.md](./UPGRADE_AND_ROLLBACK.md#updating-from-a-git-checkout-no-newer-signed-release-yet).
+If the installer file refuses the `update` word, the checkout itself is stale —
+`git pull` first, or download the fresh installer once:
+
+```bash
+curl -fsSLO https://github.com/smahud/uaeg/releases/latest/download/install.sh
+curl -fsSLO https://github.com/smahud/uaeg/releases/latest/download/install.sh.sha256
+sha256sum -c install.sh.sha256 && sudo bash install.sh
+```
 
 ## `uaeg doctor` walkthrough
 
