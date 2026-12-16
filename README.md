@@ -8,7 +8,7 @@ native capabilities of the server, up to and including root.
 
 [![CI](https://github.com/smahud/uaeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/smahud/uaeg/actions/workflows/ci.yml)
 
-**Current release: v1.0.0** (tag `v1.0.0`); **main is preparing v1.1.3** — multi-OS
+**Current release: v1.0.0** (tag `v1.0.0`); **main is preparing v1.1.4** — multi-OS
 support (Debian/RHEL/Alpine families), init-system abstraction (systemd +
 OpenRC), and the 2026-12-12 audit fixes ([docs/OS_SUPPORT.md](docs/OS_SUPPORT.md),
 [audit report](report/OS_SUPPORT_AUDIT_2026-12-12.md)) — the 2026-12-13

@@ -102,7 +102,7 @@ APP_BACKUP=""
 CONFIG_BACKUP=""
 # Release this installer belongs to (used for standalone bootstrap, FR-002).
 # Override the source version at runtime with: --version X.Y.Z or UAEG_VERSION=X.Y.Z
-UAEG_RELEASE_VERSION="1.1.3"
+UAEG_RELEASE_VERSION="1.1.4"
 FETCH_VERSION=""
 
 # ----------------------------------------------------------------------
