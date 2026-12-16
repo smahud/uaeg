@@ -9,21 +9,21 @@
       "size": 22140
     }
   },
-  "created_at": "2026-12-16T05:26:11+00:00",
+  "created_at": "2026-12-16T05:46:18+00:00",
   "product": "uaeg",
   "sbom": {
     "path": "uaeg-sbom.cdx.json",
-    "sha256": "9bda87ad755ec2ca2527aa2e37844c4513586ffa89963a9f055464c58d3d58ec",
+    "sha256": "03c3c149802e7a105986a88003503f5346772ce04ef0d853806e365e050ff174",
     "size": 28367
   },
   "signing_key_fingerprint": "7eee7f9af833403712f04e4f6e202fc2365adc54422f3532ed793169f94fe4b0",
   "source": {
     "archive": {
       "path": "uaeg-1.1.4.tar.gz",
-      "sha256": "0cc0c88d17f9084d5663c1da53f857f7603275e9f3c2b74ea7e48599467c2189",
-      "size": 1546199
+      "sha256": "63892d61d5a926792f1fed142d712d8d3fbfa204fb4b16ac60440bd2e256feac",
+      "size": 3097883
     },
-    "git_sha": "928fbb6657df52645bebb5e3234c5496b0387869"
+    "git_sha": "fa9bfeb5f70b3f40a258ec366807593ab4390710"
   },
   "updater": {
     "interface": 1,
