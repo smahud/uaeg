@@ -36,7 +36,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the tagged commit
+        # Full history: the two-commit release verification resolves the
+        # tag commit's PARENT (the pinned code commit X) - a depth-1
+        # checkout makes `git rev-parse <sha>^` fail and the pin check
+        # falls through with a literal "<sha>^" string (v1.1.4 incident).
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 (A5: SHA-pinned)
+        with:
+          fetch-depth: 0
 
       - name: Verify the tagged tree ships the documented scripts
         run: |
@@ -124,7 +130,10 @@ jobs:
           # points at Y. The pin must equal either the tag commit or its
           # parent - anything else is a moved tag / mismatched release.
           PINNED="$(cat /tmp/pinned_sha)"
+          # Hardened parent resolution: rev-parse prints the literal
+          # argument on failure; never accept a non-40-hex "parent".
           PIN_PARENT="$(git rev-parse "$TAG_COMMIT^" 2>/dev/null || true)"
+          if ! [[ "$PIN_PARENT" =~ ^[0-9a-f]{40}$ ]]; then PIN_PARENT=""; fi
           if [ "$PINNED" != "$TAG_COMMIT" ] && [ "$PINNED" != "$PIN_PARENT" ]; then
             echo "::error::manifest pins commit $PINNED but the tag points at $TAG_COMMIT (parent $PIN_PARENT) - the tag does not match the signed manifest"
             exit 1
