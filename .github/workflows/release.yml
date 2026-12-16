@@ -46,7 +46,7 @@ jobs:
           # verify_release.py accepts ANY committed release key, so assert
           # the FULL keyring is present (P3 audit 2026-12-13: the old check
           # only required keys 1 and 2 while keys 3-5 are equally trusted).
-          for k in 1 2 3 4 5; do
+          for k in 1 2 3 4 5 6; do
             test -f "release/keys/uaeg-release-${k}.pub.pem" \
               || { echo "::error::release public key ${k} missing"; exit 1; }
           done
@@ -113,12 +113,33 @@ jobs:
           assert sbom.get("dependencies"), "SBOM lacks the dependency graph"
           print(f"SBOM OK: {len(libs)} libraries, pinned into the signed manifest")
           PY
+          # The release pipeline is TWO commits by design (P1-1, v1.1.4):
+          # the signed manifest is built from commit X and pins X, and the
+          # manifest artifacts are committed as X's child (commit Y); the tag
+          # points at Y. The pin must equal either the tag commit or its
+          # parent - anything else is a moved tag / mismatched release.
           PINNED="$(cat /tmp/pinned_sha)"
-          if [ "$PINNED" != "$GITHUB_SHA" ]; then
-            echo "::error::manifest pins commit $PINNED but the tag points at $GITHUB_SHA - the tag does not match the signed manifest"
+          PIN_PARENT="$(git rev-parse "$GITHUB_SHA^" 2>/dev/null || true)"
+          if [ "$PINNED" != "$GITHUB_SHA" ] && [ "$PINNED" != "$PIN_PARENT" ]; then
+            echo "::error::manifest pins commit $PINNED but the tag points at $GITHUB_SHA (parent $PIN_PARENT) - the tag does not match the signed manifest"
             exit 1
           fi
-          echo "source pin OK: tag == signed manifest commit $GITHUB_SHA"
+          # The pinned commit must be an ANCESTOR of the tag (prevents a
+          # manifest from v1.1.4 being re-used to authorize a different tree).
+          if ! git merge-base --is-ancestor "$PINNED" "$GITHUB_SHA" 2>/dev/null; then
+            echo "::error::pinned commit $PINNED is not an ancestor of the tag commit $GITHUB_SHA"
+            exit 1
+          fi
+          # Nothing outside release/manifests/ may differ between the pinned
+          # commit and the tag commit: the child commit may ONLY add the
+          # manifest artifacts (it cannot smuggle code past the CI that ran
+          # on the pinned commit).
+          CHANGED="$(git diff --name-only "$PINNED" "$GITHUB_SHA" -- . ':!release/manifests')"
+          if [ -n "$CHANGED" ]; then
+            echo "::error::the tag commit changes files outside release/manifests/: $CHANGED"
+            exit 1
+          fi
+          echo "source pin OK: tag == signed manifest commit $PINNED (two-commit release shape)"
 
       - name: Stage the release assets (versioned updater name, sha256 sidecars)
         run: |
@@ -175,7 +196,7 @@ jobs:
           - \`install.sh\` + \`.sha256\` — verified one-line installer (docs/INSTALL.md, Option B). Pins $GITHUB_REF_NAME.
           - \`upgrade.sh\` + \`.sha256\` — the PERMANENT upgrade bootstrap: download ONCE, reuse for every future release (\`sudo bash upgrade.sh\`; docs/UPGRADE_CONTRACT.md, contract v3).
           - \`uaeg-updater-${VERSION}.sh\` + \`.sha256\` — the versioned safe-upgrade updater (fetched and verified automatically by the bootstrap).
-          - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-5 since v1.0.0 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed). Since $GITHUB_REF_NAME the manifest also pins the exact source commit (git_sha) and the source archive hash.
+          - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-6 since v1.1.4, uaeg-release-5 v1.0.0 - v1.1.3, uaeg-release-4 v0.4.1 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed). Since v1.1.0 the manifest also pins the exact source commit (git_sha) and the source archive hash; since v1.1.4 the release shape is two commits (code commit X, manifest-artifacts child Y) by design.
           - \`uaeg-${VERSION}.tar.gz\` + \`.sha256\` — the DETERMINISTIC source archive (git archive); fresh installs fetch and verify THIS archive against the signed manifest instead of the auto-generated GitHub archive.
           - \`uaeg-sbom.cdx.json\` + \`.sha256\` — COMPLETE CycloneDX 1.5 software bill of materials: full runtime closure (transitive dependencies with resolved versions, licenses, content hashes, dependency graph). Its SHA-256 is pinned inside the signed manifest.
 

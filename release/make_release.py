@@ -15,9 +15,11 @@ Produces under release/manifests/v<version>/:
 
 Enterprise re-audit 2026-12-13 (P1-1): the manifest now pins the ENTIRE
 application source, not only the three installer scripts -
-  source.git_sha  the exact commit the tag must point at (the updater
-                  verifies its staging clone's HEAD against it; a moved
-                  tag or a tampered tree cannot pass)
+  source.git_sha  the exact commit the release is cut from (commit X:
+                  code + CI-proven). The updater accepts the staged
+                  clone's HEAD being X or X's child (the manifest-
+                  artifacts commit Y); a moved tag or a tampered tree
+                  still cannot pass (tree-hash comparison)
   source.archive  a deterministic `git archive` tarball shipped as a
                   release asset (the fresh-install path downloads and
                   hash-verifies it instead of the auto-generated GitHub
@@ -263,7 +265,11 @@ def main() -> int:
     print(f"signature written: {sig_path} (verified against {verified_with})")
     print(f"updater asset    : {updater_name}")
     print(f"source pin       : git_sha={sha[:12]} archive={archive_name} ({archive_sha[:16]}...)")
-    print("commit these files, then tag v" + version + " AT THIS COMMIT")
+    # Two-commit release shape (v1.1.4): the manifest pins THIS commit (X)
+    # and is committed as X's child (Y); the tag goes on Y.
+    print("commit these files, then tag v" + version + " AT THE CHILD COMMIT")
+    print("(two-commit release shape: this manifest pins X=" + sha[:12] + ";")
+    print(" commit the manifest artifacts as X's child and tag the child Y)")
     return 0
 
 

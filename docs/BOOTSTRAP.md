@@ -155,7 +155,8 @@ Rotation is an **exceptional, operator-visible event**, never silent:
 
 Current keys: `uaeg-release-1` (historical: releases <= v0.3.3),
 `uaeg-release-2` (v0.3.4 - v0.3.5), `uaeg-release-3` (v0.4.0),
-`uaeg-release-4` (v0.4.1) and `uaeg-release-5` (v1.0.0+).
+`uaeg-release-4` (v0.4.1), `uaeg-release-5` (v1.0.0 - v1.1.3) and
+`uaeg-release-6` (v1.1.4+).
 Fingerprints (sha256 of the PEM, first 16 hex): see
 `bash upgrade.sh --bootstrap-info`.
 
@@ -204,6 +205,22 @@ the existing configuration is accepted BEFORE anything is replaced, and
 all configuration-touching Python steps run with a sanitized interpreter
 (`env -u PYTHONPATH … -P`) whose loaded `uaeg` origin is asserted. See
 docs/TROUBLESHOOTING.md and report/ROOT_CAUSE_ANALYSIS.md.
+
+**Rotation 5 -> 6 at v1.1.4** (bootstrap keyring v6): same operational
+shape as the previous rotations — the publisher's `uaeg-release-5`
+private key is no longer available, so v1.1.4+ is signed with
+`uaeg-release-6` (rotation authorized by the operator on 2026-12-16).
+The keyrings in `install.sh` and `upgrade.sh` trust ALL SIX keys
+(historical releases keep verifying for pins/downgrades). Consequences
+per operator state:
+
+- **Bootstrap downloaded during v1.0.0 - v1.1.3 (keyring = keys 1-5)** —
+  will refuse v1.1.4+ manifests with the explicit rotation message;
+  perform the ONE-TIME refresh above.
+- **Fresh downloads (v1.1.4+)** — trust all six keys; no action needed.
+- Deprecation window (P2-8): key 5 stays in the keyring for two minor
+  release lines after v1.1.4, then it is removed from newly generated
+  keyrings (historical releases keep verifying with historical bootstraps).
 
 **Rotation 4 -> 5 at v1.0.0** (bootstrap keyring v5): same operational
 shape as the previous rotations — the publisher's `uaeg-release-4`
