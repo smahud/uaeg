@@ -87,8 +87,25 @@ ss -ltnp | grep 3902
 
 ### 3. Agent gets `401 Unauthorized`
 
-**Diagnose:** auth is checked per request, so a `401` means the presented secret did not
-match an active key.
+Authentication runs on every request. The gateway returns the same public
+401 for an unmatched credential and a key database failure. Check the
+service log for the corresponding request before rotating a key.
+
+- `stage=lookup` means the key lookup failed. Run `sudo uaeg doctor` and
+  check database access and integrity.
+- `stage=last_used` means the key matched, but recording its use failed.
+  Check database write permissions, locks and available disk space.
+  The gateway denies the request and rolls back the failed write.
+- `generated_format=False` means none of the supplied candidates matched
+  the format produced by `uaeg generate`. Check for truncation, extra
+  quotes or an unresolved secret placeholder at the client or proxy.
+- `generated_format=True` means at least one candidate had the expected
+  format but none matched an active key. Check the destination and key
+  assignment. Format alone cannot establish the identity of a key.
+
+These diagnostics are local to the gateway. They contain no credential
+values. Older builds may log a database exception and an invalid-key
+warning for the same request.
 
 - **Revoked key:** `uaeg keys list` — is the key's status `active`? Revoked keys fail
   instantly.
@@ -112,8 +129,8 @@ match an active key.
   auth is even reached and corrupts audit timestamps. Check `timedatectl` and NTP sync
   (`timedatectl timesync-status`) if requests fail in confusing ways.
 
-**Fix:** match the key in `uaeg keys list`, confirm `LAST USED` advances when the client
-tries, rotate or regenerate as needed.
+**Fix:** match the key in `uaeg keys list`, check `LAST USED` after a successful request
+(updates are throttled to once per minute), rotate or regenerate as needed.
 
 ### 4. Agent gets TLS errors
 
