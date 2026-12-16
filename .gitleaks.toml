@@ -1,0 +1,11 @@
+# gitleaks allowlist (release pipeline, v1.1.4):
+# the signed release manifest records the PUBLIC half of the release
+# signing key (signing_key_fingerprint = sha256 of the public PEM/DER) —
+# public data by design (docs/BOOTSTRAP.md "Attribution"), but the field
+# name trips the generic-api-key heuristic. Scope: release manifests ONLY.
+[allowlist]
+description = "UAEG release manifests publish public signing-key fingerprints"
+files = [
+  '''release/manifests/.+/uaeg-manifest\.json''',
+  '''^release/manifests/.+/uaeg-manifest\.json$''',
+]

@@ -1096,7 +1096,12 @@ Available tags: git ls-remote --tags $REPO_URL" "$tolerance"
         return 1
       fi
       say "cloning tag $TARGET_REF from $REPO_URL into isolated staging"
-      if ! git clone --quiet --depth 1 --branch "$TARGET_REF" "$REPO_URL" "$TMP_CLONE/uaeg" 2>/dev/null; then
+      # depth 2: the two-commit release shape pins HEAD^ (the code commit
+      # X behind the manifest-artifacts commit Y the tag points at) - a
+      # depth-1 clone would leave the parent unavailable and the pin
+      # unverifiable on real HTTPS remotes (local-path clones ignore depth,
+      # which is why the contract suite alone did not catch this).
+      if ! git clone --quiet --depth 2 --branch "$TARGET_REF" "$REPO_URL" "$TMP_CLONE/uaeg" 2>/dev/null; then
         handle_stage_failure "git clone of tag $TARGET_REF failed from $REPO_URL (offline? wrong remote?) - nothing was changed" "$tolerance"
         return 1
       fi
