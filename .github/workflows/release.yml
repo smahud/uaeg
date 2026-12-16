@@ -51,6 +51,11 @@ jobs:
               || { echo "::error::release public key ${k} missing"; exit 1; }
           done
 
+      - name: Resolve the tag's commit (annotated tags point at a tag object)
+        # For an annotated tag, GITHUB_SHA may be the TAG OBJECT sha; the
+        # gate and the pin comparisons need the COMMIT the tag points at.
+        run: echo "TAG_COMMIT=$(git rev-parse "$GITHUB_REF_NAME^{commit}")" >> "$GITHUB_ENV"
+
       - name: Verify the tagged commit passed the COMPLETE required CI (exact SHA)
         # Release gate (R-08, re-audit 2026-12-13): the old inline check
         # counted successful check-runs and accepted when AT LEAST ONE
@@ -64,7 +69,7 @@ jobs:
         # tests/test_unit_release_gate.py for the negative-test matrix.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 release/verify_release_gate.py "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+        run: python3 release/verify_release_gate.py "$GITHUB_REPOSITORY" "$TAG_COMMIT"
 
       - name: Verify the installer pins this tag's version
         run: |
@@ -119,22 +124,22 @@ jobs:
           # points at Y. The pin must equal either the tag commit or its
           # parent - anything else is a moved tag / mismatched release.
           PINNED="$(cat /tmp/pinned_sha)"
-          PIN_PARENT="$(git rev-parse "$GITHUB_SHA^" 2>/dev/null || true)"
-          if [ "$PINNED" != "$GITHUB_SHA" ] && [ "$PINNED" != "$PIN_PARENT" ]; then
-            echo "::error::manifest pins commit $PINNED but the tag points at $GITHUB_SHA (parent $PIN_PARENT) - the tag does not match the signed manifest"
+          PIN_PARENT="$(git rev-parse "$TAG_COMMIT^" 2>/dev/null || true)"
+          if [ "$PINNED" != "$TAG_COMMIT" ] && [ "$PINNED" != "$PIN_PARENT" ]; then
+            echo "::error::manifest pins commit $PINNED but the tag points at $TAG_COMMIT (parent $PIN_PARENT) - the tag does not match the signed manifest"
             exit 1
           fi
           # The pinned commit must be an ANCESTOR of the tag (prevents a
           # manifest from v1.1.4 being re-used to authorize a different tree).
-          if ! git merge-base --is-ancestor "$PINNED" "$GITHUB_SHA" 2>/dev/null; then
-            echo "::error::pinned commit $PINNED is not an ancestor of the tag commit $GITHUB_SHA"
+          if ! git merge-base --is-ancestor "$PINNED" "$TAG_COMMIT" 2>/dev/null; then
+            echo "::error::pinned commit $PINNED is not an ancestor of the tag commit $TAG_COMMIT"
             exit 1
           fi
           # Nothing outside release/manifests/ may differ between the pinned
           # commit and the tag commit: the child commit may ONLY add the
           # manifest artifacts (it cannot smuggle code past the CI that ran
           # on the pinned commit).
-          CHANGED="$(git diff --name-only "$PINNED" "$GITHUB_SHA" -- . ':!release/manifests')"
+          CHANGED="$(git diff --name-only "$PINNED" "$TAG_COMMIT" -- . ':!release/manifests')"
           if [ -n "$CHANGED" ]; then
             echo "::error::the tag commit changes files outside release/manifests/: $CHANGED"
             exit 1
