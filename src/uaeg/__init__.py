@@ -4,7 +4,7 @@ An MCP-over-HTTPS bridge that lets compatible hosted AI agents execute
 native operating-system commands directly on a remote Linux VPS.
 """
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 PRODUCT_NAME = "UAEG"
 USER_AGENT = f"{PRODUCT_NAME}/{__version__}"

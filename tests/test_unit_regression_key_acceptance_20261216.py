@@ -305,7 +305,7 @@ async def test_k1_middleware_duplicate_authorization_still_400(env):
         store.close()
 
 
-async def test_k1_middleware_db_failure_fails_closed_on_alt_presentation(env):
+async def test_k1_middleware_db_failure_fails_closed_on_alt_presentation(env, caplog):
     """The fail-closed contract (audit B) covers the new presentations too."""
     from unittest.mock import patch
 
@@ -330,6 +330,9 @@ async def test_k1_middleware_db_failure_fails_closed_on_alt_presentation(env):
                 },
             )
         assert sent[0]["status"] == 401
+        assert "stage=lookup" in caplog.text
+        assert "invalid or revoked" not in caplog.text
+        assert "simulated database corruption" not in caplog.text
         assert not calls
     finally:
         store.close()
@@ -507,3 +510,68 @@ async def test_k1_e2e_sdk_style_session_flow_via_x_api_key(server, env):
         # the tool resolved the calling key from the X-API-Key request
         text = body["result"]["content"][0]["text"]
         assert key_id in text, text
+
+
+async def test_mcp_last_used_failure_denies_then_recovers(env, caplog):
+    """An unavailable audit write must not escape ASGI or leave a writer lock."""
+    import sqlite3
+
+    from uaeg.auth import BearerAuthMiddleware
+
+    key_id, secret = make_key(env, "UsageWrite")
+    store = _middleware_store(env)
+    inner, calls = await _inner_recorder()
+    app = BearerAuthMiddleware(inner, store)
+    scope = {
+        "type": "http", "path": "/mcp", "method": "POST",
+        "headers": [(b"authorization", f"Bearer {secret}".encode())],
+    }
+    other = sqlite3.connect(env["data"] / "uaeg.db", timeout=0.2)
+    try:
+        other.execute(
+            "CREATE TRIGGER reject_usage BEFORE UPDATE OF last_used_at ON keys "
+            "BEGIN SELECT RAISE(ABORT, 'private storage detail'); END"
+        )
+        sent = await _run_auth(app, scope)
+        assert sent[0]["status"] == 401
+        assert not calls
+        assert store.get_key(key_id)["last_used_at"] is None
+        assert "last_used" in caplog.text
+        for sensitive in (secret, "private storage detail"):
+            assert sensitive not in caplog.text
+            assert sensitive.encode() not in sent[1]["body"]
+        other.execute("DROP TRIGGER reject_usage")
+        retry = await _run_auth(app, scope)
+        assert retry[0]["status"] == 200
+        assert len(calls) == 1
+        assert store.get_key(key_id)["last_used_at"] is not None
+    finally:
+        other.close()
+        store.close()
+
+
+async def test_rejected_key_diagnostics_are_local_only(env, caplog):
+    from uaeg import security
+    from uaeg.auth import BearerAuthMiddleware
+
+    make_key(env, "Diagnostic")
+    store = _middleware_store(env)
+    inner, calls = await _inner_recorder()
+    app = BearerAuthMiddleware(inner, store)
+    try:
+        responses = []
+        for candidate, expected in ((security.generate_secret(), True), ("placeholder", False)):
+            caplog.clear()
+            sent = await _run_auth(app, {
+                "type": "http", "path": "/mcp", "method": "POST",
+                "headers": [(b"authorization", f"Bearer {candidate}".encode())],
+            })
+            assert sent[0]["status"] == 401
+            assert f"generated_format={expected}" in caplog.text
+            assert candidate not in caplog.text
+            assert b"generated_format" not in sent[1]["body"]
+            responses.append(sent)
+        assert responses[0] == responses[1]
+        assert not calls
+    finally:
+        store.close()

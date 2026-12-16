@@ -1533,6 +1533,128 @@ assert_in "$LOG" "nothing to update" "T-61 pesan 'nothing to update'"
 assert_in "$LOG" "sudo bash install.sh --domain" "T-61 panduan fresh install"
 ln -sf "$VENV_UAEG" "$TESTBIN/uaeg"   # pulihkan detektor tautan sistem
 
+# ----------------------------------------------------------------------
+# T-62 / T-63 — TWO-COMMIT RELEASE SHAPE (v1.1.4, P1-1 pipeline fix):
+# the signed manifest pins commit X (code) and is committed as X's child
+# (Y, the manifest artifacts); the tag points at Y. The updater must accept
+# HEAD=Y with pin=X (T-62) and still refuse a moved/tampered tag (T-63).
+# ----------------------------------------------------------------------
+t "T-62: upgrade ke rilis 2-commit (manifest pin == HEAD^) diterima"
+# ----------------------------------------------------------------------
+WORK_P="$BASE/work-p"; REMOTE_P="$BASE/remote-p.git"; GIT_P_DIR="$BASE/gitp"
+make_source "$WORK_P" "27.0.0"
+git init --bare -q "$REMOTE_P"
+# commit X: kode rilis (27.0.0) - dari template repo (versi sudah di-set)
+git clone -q "$REPO_DIR" "$GIT_P_DIR"
+git -C "$GIT_P_DIR" checkout -q -B main
+git -C "$GIT_P_DIR" remote set-url origin "$REMOTE_P"
+sed -i "s/^version[[:space:]]*=[[:space:]]*\".*\"/version = \"27.0.0\"/" "$GIT_P_DIR/pyproject.toml"
+sed -i "s/^__version__[[:space:]]*=[[:space:]]*\".*\"/__version__ = \"27.0.0\"/" "$GIT_P_DIR/src/uaeg/__init__.py"
+patch_installsh "$GIT_P_DIR/install.sh" > "$GIT_P_DIR/install.sh.tmp" && mv "$GIT_P_DIR/install.sh.tmp" "$GIT_P_DIR/install.sh"
+git -C "$GIT_P_DIR" -c user.email=ci@test -c user.name=ci commit -qam "release 27.0.0 (X)"
+git -C "$GIT_P_DIR" push -q origin main
+PIN_X="$(git -C "$GIT_P_DIR" rev-parse HEAD)"
+# commit Y: artefak manifest sebagai ANAK dari X
+mkdir -p "$GIT_P_DIR/release/manifests/v27.0.0"
+python3 - "$WORK_P" "$GIT_P_DIR" "$PIN_X" "27.0.0" "$TESTKEY_DIR/test-release.key" <<'PYMAKEREL'
+import hashlib, json, os, subprocess, sys
+work, gdir, pin_x, ver, key = sys.argv[1:6]
+mdir = os.path.join(gdir, "release", "manifests", "v" + ver)
+updater = open(os.path.join(work, "updater-test.sh"), "rb").read()
+manifest = {
+    "product": "uaeg",
+    "version": ver,
+    "updater": {"path": "uaeg-updater-%s.sh" % ver,
+                "sha256": hashlib.sha256(updater).hexdigest(),
+                "size": len(updater), "interface": 1},
+    "assets": {},
+    "source": {"git_sha": pin_x},
+}
+mpath = os.path.join(mdir, "uaeg-manifest.json")
+open(mpath, "w", encoding="utf-8").write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+sig = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", key, "-rawin",
+                      "-in", mpath, "-out", mpath + ".sig"], capture_output=True)
+sys.exit(sig.returncode)
+PYMAKEREL
+git -C "$GIT_P_DIR" add release/manifests/v27.0.0
+git -C "$GIT_P_DIR" -c user.email=ci@test -c user.name=ci commit -qm "release artifacts 27.0.0 (Y)"
+git -C "$GIT_P_DIR" tag v27.0.0
+git -C "$GIT_P_DIR" push -q origin main --tags
+# server rilis: updater asset + manifest dari commit Y
+mkdir -p "$RELROOT/download/v27.0.0"
+cp "$WORK_P/updater-test.sh" "$RELROOT/download/v27.0.0/uaeg-updater-27.0.0.sh"
+cp "$GIT_P_DIR/release/manifests/v27.0.0/uaeg-manifest.json" "$RELROOT/download/v27.0.0/"
+cp "$GIT_P_DIR/release/manifests/v27.0.0/uaeg-manifest.json.sig" "$RELROOT/download/v27.0.0/"
+set_latest_tag "27.0.0"
+export UAEG_REPO_URL="$REMOTE_P"
+KEYS_BEFORE_62="$(db_keys)"
+printf 'y\n' | bash "$OPERATOR_UNI/install.sh" update > "$LOG" 2>&1
+RUN_RC=$?
+assert_rc 0 "T-62 upgrade ke rilis 2-commit rc=0"
+assert_eq "$(installed_version)" "27.0.0" "T-62 versi sekarang 27.0.0"
+assert_eq "$(db_keys)" "$KEYS_BEFORE_62" "T-62 kunci agent identik (zero data loss)"
+assert_in "$LOG" "staged tree is the exact pinned commit" "T-62 pin X diterima (pesan verifikasi pin)"
+
+# ----------------------------------------------------------------------
+t "T-63: tag DIPINDAHKAN ke commit lain -> updater menolak (pin mismatch)"
+# ----------------------------------------------------------------------
+# Buat remote Q: salin remote P, lalu pindahkan tag v28.0.0 (2-commit, pin
+# X28) ke commit TAK BERELASI. Pin tidak cocok dengan HEAD/HEAD^ -> tolak.
+WORK_Q="$BASE/work-q"; REMOTE_Q="$BASE/remote-q.git"; GIT_Q_DIR="$BASE/gitq"
+make_source "$WORK_Q" "28.0.0"
+git init --bare -q "$REMOTE_Q"
+git clone -q "$REPO_DIR" "$GIT_Q_DIR"
+git -C "$GIT_Q_DIR" checkout -q -B main
+git -C "$GIT_Q_DIR" remote set-url origin "$REMOTE_Q"
+sed -i "s/^version[[:space:]]*=[[:space:]]*\".*\"/version = \"28.0.0\"/" "$GIT_Q_DIR/pyproject.toml"
+sed -i "s/^__version__[[:space:]]*=[[:space:]]*\".*\"/__version__ = \"28.0.0\"/" "$GIT_Q_DIR/src/uaeg/__init__.py"
+patch_installsh "$GIT_Q_DIR/install.sh" > "$GIT_Q_DIR/install.sh.tmp" && mv "$GIT_Q_DIR/install.sh.tmp" "$GIT_Q_DIR/install.sh"
+git -C "$GIT_Q_DIR" -c user.email=ci@test -c user.name=ci commit -qam "release 28.0.0 (X)"
+git -C "$GIT_Q_DIR" push -q origin main
+PIN_X28="$(git -C "$GIT_Q_DIR" rev-parse HEAD)"
+mkdir -p "$GIT_Q_DIR/release/manifests/v28.0.0"
+python3 - "$WORK_Q" "$GIT_Q_DIR" "$PIN_X28" "28.0.0" "$TESTKEY_DIR/test-release.key" <<'PYMAKEREL'
+import hashlib, json, os, subprocess, sys
+work, gdir, pin_x, ver, key = sys.argv[1:6]
+mdir = os.path.join(gdir, "release", "manifests", "v" + ver)
+updater = open(os.path.join(work, "updater-test.sh"), "rb").read()
+manifest = {
+    "product": "uaeg",
+    "version": ver,
+    "updater": {"path": "uaeg-updater-%s.sh" % ver,
+                "sha256": hashlib.sha256(updater).hexdigest(),
+                "size": len(updater), "interface": 1},
+    "assets": {},
+    "source": {"git_sha": pin_x},
+}
+mpath = os.path.join(mdir, "uaeg-manifest.json")
+open(mpath, "w", encoding="utf-8").write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+sig = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", key, "-rawin",
+                      "-in", mpath, "-out", mpath + ".sig"], capture_output=True)
+sys.exit(sig.returncode)
+PYMAKEREL
+git -C "$GIT_Q_DIR" add release/manifests/v28.0.0
+git -C "$GIT_Q_DIR" -c user.email=ci@test -c user.name=ci commit -qm "release artifacts 28.0.0 (Y)"
+git -C "$GIT_Q_DIR" tag v28.0.0
+# commit TAK BERELASI di atas Y: modifikasi kode (README) + pindahkan tag ke sini
+echo "tampered" >> "$GIT_Q_DIR/README.md"
+git -C "$GIT_Q_DIR" -c user.email=ci@test -c user.name=ci commit -qam "unrelated post-Y commit"
+git -C "$GIT_Q_DIR" tag -f v28.0.0 >/dev/null 2>&1
+git -C "$GIT_Q_DIR" push -q origin main --tags --force
+mkdir -p "$RELROOT/download/v28.0.0"
+cp "$WORK_Q/updater-test.sh" "$RELROOT/download/v28.0.0/uaeg-updater-28.0.0.sh"
+cp "$GIT_Q_DIR/release/manifests/v28.0.0/uaeg-manifest.json" "$RELROOT/download/v28.0.0/"
+cp "$GIT_Q_DIR/release/manifests/v28.0.0/uaeg-manifest.json.sig" "$RELROOT/download/v28.0.0/"
+set_latest_tag "28.0.0"
+export UAEG_REPO_URL="$REMOTE_Q"
+INSTALL_HASH_63="$(tree_hash "$INSTALL")"
+printf 'y\n' | bash "$OPERATOR_UNI/install.sh" update > "$LOG" 2>&1
+RUN_RC=$?
+assert_rc 1 "T-63 rc=1 (tag dipindahkan -> tolak, bukan upgrade)"
+assert_in "$LOG" "does NOT match the signed manifest pin" "T-63 pesan pin mismatch"
+assert_eq "$(installed_version)" "27.0.0" "T-63 versi tetap 27.0.0 (tidak ada mutasi)"
+assert_eq "$(tree_hash "$INSTALL")" "$INSTALL_HASH_63" "T-63 pohon aplikasi identik (nol mutasi)"
+
 # matikan server rilis yang dinyalakan lagi di T-39
 kill "$RELSRV_PID" 2>/dev/null || true
 

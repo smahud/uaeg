@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -264,15 +265,22 @@ class BearerAuthMiddleware:
         candidates = candidate_tokens(headers, query)
 
         key = None
+        stage = "lookup"
+        store_failed = False
         try:
             for token in candidates:
                 key = resolve_key(token, self.store)
                 if key is not None:
+                    stage = "last_used"
+                    self.store.touch_key_last_used(key["key_id"])
                     break
         except Exception:  # noqa: BLE001 - B (audit 2026-12-13): a database
             # failure during authentication must DENY, never crash the
             # listener or fall back to an unauthenticated pass.
-            log.exception("key resolution failed - denying the request")
+            # Keep the public denial uniform. Avoid logging exception text,
+            # SQL, credential material or a misleading invalid-key warning.
+            store_failed = True
+            log.error("MCP authentication store failure (stage=%s)", stage)
             key = None
         if key is None:
             reason = "missing" if not candidates else "invalid or revoked"
@@ -286,11 +294,18 @@ class BearerAuthMiddleware:
                 },
                 extra_headers=[(b"www-authenticate", b'Bearer error="invalid_token"')],
             )
-            if candidates:
-                log.warning("rejected MCP request with %s bearer token", reason)
+            if candidates and not store_failed:
+                # Diagnostic only. Never gate verification on token shape.
+                generated_format = any(
+                    re.fullmatch(re.escape(security.SECRET_PREFIX) + r"[A-Za-z0-9_-]{43}", value)
+                    for value in candidates
+                )
+                log.warning(
+                    "rejected MCP request with %s bearer token (generated_format=%s)",
+                    reason, generated_format,
+                )
             return
 
-        self.store.touch_key_last_used(key["key_id"])
         await self.app(scope, receive, send)
 
 

@@ -257,10 +257,11 @@ class Store:
                     return
             except ValueError:
                 pass
-        self._db.execute(
-            "UPDATE keys SET last_used_at=? WHERE key_id=?", (utcnow(), key_id)
-        )
-        self._db.commit()
+        # Release the SQLite writer lock on either statement or commit failure.
+        with self._db:
+            self._db.execute(
+                "UPDATE keys SET last_used_at=? WHERE key_id=?", (utcnow(), key_id)
+            )
 
     # ------------------------------------------------------------------
     # jobs

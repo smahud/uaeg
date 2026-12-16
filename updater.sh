@@ -1215,16 +1215,33 @@ if sha:
 PY
 )"
   if [[ -n "$pinned_sha" ]]; then
-    local staged_head=""
+    local staged_head="" staged_parent=""
     staged_head="$(git -C "$SOURCE_DIR" rev-parse HEAD 2>/dev/null || true)"
     if [[ -z "$staged_head" ]]; then
       die "staged source is not a git checkout but the manifest pins commit $pinned_sha - verification FAILED (nothing was changed)"
-    elif [[ "$staged_head" != "$pinned_sha" ]]; then
+    fi
+    # The release pipeline is TWO commits by design (P1-1, v1.1.4): commit X
+    # carries the release code; the signed manifest built from X pins X, and
+    # the manifest artifacts are then committed as X's CHILD (commit Y). The
+    # tag points at Y, so the staged clone's HEAD is Y while the pin is X:
+    # HEAD^ (the parent). A pin equal to either is the documented shape.
+    staged_parent="$(git -C "$SOURCE_DIR" rev-parse HEAD^ 2>/dev/null || true)"
+    if [[ "$staged_head" != "$pinned_sha" && "$staged_parent" != "$pinned_sha" ]]; then
       die "staged source HEAD ($staged_head) does NOT match the signed manifest pin ($pinned_sha).
 The tag may have been moved or the remote tree tampered with - NOTHING was changed."
-    else
-      say "source verification: staged tree is the exact pinned commit ${pinned_sha:0:12}"
     fi
+    # A matching sha alone is not enough (the same commit could later gain a
+    # moved tag): prove the WORK TREE content equals the pinned commit's tree.
+    # If it differs, the tag was moved onto an unrelated commit (or content
+    # was rewritten) - refuse. This closes the moved-tag hole for BOTH the
+    # one-commit and the two-commit release shapes.
+    local pinned_ref="HEAD"
+    if [[ "$staged_parent" == "$pinned_sha" ]]; then pinned_ref="HEAD^"; fi
+    if ! git -C "$SOURCE_DIR" diff --quiet "$pinned_ref" HEAD -- . ':!release/manifests' 2>/dev/null; then
+      die "staged source tree does NOT match the pinned commit's tree ($pinned_sha).
+The tag may have been moved or the remote tree tampered with - NOTHING was changed."
+    fi
+    say "source verification: staged tree is the exact pinned commit ${pinned_sha:0:12} (+ manifest artifacts)"
   else
     say "source verification: manifest predates source pinning (no git_sha) - installer hashes only"
   fi
