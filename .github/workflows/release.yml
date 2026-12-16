@@ -29,6 +29,9 @@ permissions:
   # A6 (final audit 2026-12-13): build-provenance attestations require the
   # OIDC identity token of this workflow run.
   id-token: write
+  # v1.1.4: persisting attestations also needs the attestations REST scope
+  # ("Resource not accessible by integration" without it).
+  attestations: write
 
 jobs:
   release:
