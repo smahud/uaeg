@@ -155,8 +155,8 @@ Rotation is an **exceptional, operator-visible event**, never silent:
 
 Current keys: `uaeg-release-1` (historical: releases <= v0.3.3),
 `uaeg-release-2` (v0.3.4 - v0.3.5), `uaeg-release-3` (v0.4.0),
-`uaeg-release-4` (v0.4.1), `uaeg-release-5` (v1.0.0 - v1.1.3) and
-`uaeg-release-6` (v1.1.4+).
+`uaeg-release-4` (v0.4.1), `uaeg-release-5` (v1.0.0 - v1.1.3),
+`uaeg-release-6` (v1.1.4) and `uaeg-release-7` (v1.1.5+).
 Fingerprints (sha256 of the PEM, first 16 hex): see
 `bash upgrade.sh --bootstrap-info`.
 
@@ -206,9 +206,24 @@ all configuration-touching Python steps run with a sanitized interpreter
 (`env -u PYTHONPATH … -P`) whose loaded `uaeg` origin is asserted. See
 docs/TROUBLESHOOTING.md and report/ROOT_CAUSE_ANALYSIS.md.
 
+**Rotation 6 -> 7 at v1.1.5** (bootstrap keyring v7): same operational
+shape as every prior rotation — the publisher's `uaeg-release-6` private
+key is no longer available, so v1.1.5+ is signed with `uaeg-release-7`
+(rotation authorized by the operator on 2026-12-18). The keyrings in
+`install.sh` and `upgrade.sh` trust ALL SEVEN keys (historical releases
+keep verifying for pins/downgrades). Consequences per operator state:
+
+- **Bootstrap downloaded during v1.1.4 (keyring = keys 1-6)** — will
+  refuse v1.1.5+ manifests with the explicit rotation message; perform
+  the ONE-TIME refresh above.
+- **Fresh downloads (v1.1.5+)** — trust all seven keys; no action needed.
+- Deprecation window (P2-8): key 6 stays in the keyring for two minor
+  release lines after v1.1.5, then it is removed from newly generated
+  keyrings (historical releases keep verifying with historical bootstraps).
+
 **Rotation 5 -> 6 at v1.1.4** (bootstrap keyring v6): same operational
 shape as the previous rotations — the publisher's `uaeg-release-5`
-private key is no longer available, so v1.1.4+ is signed with
+private key is no longer available, so v1.1.4+ was signed with
 `uaeg-release-6` (rotation authorized by the operator on 2026-12-16).
 The keyrings in `install.sh` and `upgrade.sh` trust ALL SIX keys
 (historical releases keep verifying for pins/downgrades). Consequences
