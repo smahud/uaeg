@@ -8,7 +8,13 @@ native capabilities of the server, up to and including root.
 
 [![CI](https://github.com/smahud/uaeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/smahud/uaeg/actions/workflows/ci.yml)
 
-**Current release: v1.0.0** (tag `v1.0.0`); **main is preparing v1.1.4** — multi-OS
+**Current release: v1.1.4** (tag `v1.1.4`); **main is preparing v1.1.5** — the
+2026-12-18 fleet-simulation reliability gate
+([fleet report](report/FLEET_SIMULATION_100ENV_2026-12-18.md)): every CI run stands
+up 100 fully isolated "server × client via uaeg" virtual environments and requires
+**100% command execution, zero failures**; and the 2026-12-18 official-SDK-client
+verification ([verification report](report/MCP_SDK_CLIENT_VERIFICATION_2026-12-18.md))
+— building on multi-OS
 support (Debian/RHEL/Alpine families), init-system abstraction (systemd +
 OpenRC), and the 2026-12-12 audit fixes ([docs/OS_SUPPORT.md](docs/OS_SUPPORT.md),
 [audit report](report/OS_SUPPORT_AUDIT_2026-12-12.md)) — the 2026-12-13
@@ -142,6 +148,14 @@ VPS itself or any machine that can reach it
     https://gw.example.com:3902/mcp --key <UAEG_AGENT_KEY>
 # add --insecure for a self-signed certificate, --cacert ca.pem for a private CA
 ```
+
+Fleet-scale reliability is a **required CI gate** on every push: 100 fully isolated
+"server × client via uaeg" virtual environments (own config, data store, TLS
+certificate, agent key and a real `uaeg serve` process each) are driven through the
+full command battery by the official MCP SDK client — with 100% command execution
+and zero failures enforced
+([`scripts/fleet_simulation.py`](scripts/fleet_simulation.py);
+[fleet report](report/FLEET_SIMULATION_100ENV_2026-12-18.md)).
 
 Upgrading is one command with one file you download **once**: since v0.4.0 the release's
 `install.sh` asset is a unified installer + verified upgrade bootstrap — it embeds the trusted

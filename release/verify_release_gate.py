@@ -53,6 +53,7 @@ REQUIRED_JOBS = (
     "Pre-commit (hygiene + ruff + bash -n)",
     "Safe-upgrade contract tests (bootstrap + updater)",
     "Install script smoke (no-service mode)",
+    "Fleet simulation (100 virtual environments)",
 )
 
 
