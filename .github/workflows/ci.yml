@@ -53,6 +53,16 @@ jobs:
         # real-server paths (S1-S6) must run on every push.
         run: python -m pytest tests/test_e2e_smoke.py tests/test_e2e_soak_driver.py -v
 
+      - name: Run end-to-end official MCP SDK client tests (transport contract)
+        # Gap closed 2026-12-18: every prior e2e suite drives /mcp with a
+        # hand-rolled JSON-RPC client, so the pinned mcp==1.30.0 transport
+        # was never exercised by its own reference client stack. A dependency
+        # bump that changes the streamable-http client contract (e.g. the
+        # 1.30.0 factory(headers=...) signature) would pass every other
+        # suite while breaking every real hosted client. This suite runs the
+        # official ClientSession against a real server, TLS and bearer auth.
+        run: python -m pytest tests/test_e2e_official_mcp_sdk.py -v
+
       - name: Run end-to-end dashboard auth tests (login, HTTPS, public bind)
         run: python -m pytest tests/test_e2e_dashboard_auth.py tests/test_e2e_hardening.py -v
 
