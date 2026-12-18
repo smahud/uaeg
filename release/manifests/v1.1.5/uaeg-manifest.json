@@ -1,0 +1,35 @@
+{
+  "assets": {
+    "install.sh": {
+      "sha256": "5f7ac8516fe5ad1dc683ec79089e71121c9fa1aeb8d8d1b4774f8bdeacec9306",
+      "size": 123483
+    },
+    "upgrade.sh": {
+      "sha256": "0e87fe859cb886c1c9c52a6b6b7d0e08728af78f9258e035153f10600a579a1c",
+      "size": 22598
+    }
+  },
+  "created_at": "2026-12-18T08:33:52+00:00",
+  "product": "uaeg",
+  "sbom": {
+    "path": "uaeg-sbom.cdx.json",
+    "sha256": "0cbbf3a62f72517ba9a12d0ad6167388fbbd51b2baea564d1f0b63e18b14f11a",
+    "size": 28367
+  },
+  "signing_key_fingerprint": "3cf3c849fe56256a5ed0b7554dcc5b1e306de75e040b9e00484e30724d16ed6e",
+  "source": {
+    "archive": {
+      "path": "uaeg-1.1.5.tar.gz",
+      "sha256": "25ac2321d07e2a1bcff74090cbad1c25b4d3ced48748ed6e963f684ddca17df8",
+      "size": 6233233
+    },
+    "git_sha": "45c841c90f8c9c2fc5d126f636e725105e4f0ab0"
+  },
+  "updater": {
+    "interface": 1,
+    "path": "uaeg-updater-1.1.5.sh",
+    "sha256": "917d7d4c85978d91cbf578e7cd48dc0d50c50b5fd27331f1d1fad927ee2fdf34",
+    "size": 87997
+  },
+  "version": "1.1.5"
+}
