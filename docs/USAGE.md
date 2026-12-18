@@ -429,6 +429,25 @@ Platforms that cannot do these things are unsupported, and UAEG does not claim c
 with them (FR-006). Report them as incompatible rather than attempting workarounds — that
 expectation is itself acceptance test [AT-19](./ACCEPTANCE.md).
 
+### Verifying the endpoint before you wire it in
+
+`scripts/verify_mcp_access.py` runs the exact wire flow a hosted platform
+takes — the official MCP Python SDK client (`ClientSession` over Streamable
+HTTP: initialize, all 13 tools, real `shell_exec`, a background job, a PTY,
+then every credential presentation and a fail-closed negative check) — and
+exits 0 only when every check passes. Run it from the VPS itself or from any
+machine that can reach it, before configuring the platform (and whenever
+"the agent cannot connect" needs a definitive answer):
+
+```bash
+# on the VPS (the service venv has every dependency):
+/opt/uaeg/.venv/bin/python scripts/verify_mcp_access.py \
+    https://gw.example.com:3902/mcp --key <UAEG_AGENT_KEY>
+
+# self-signed certificate (dev/throwaway VPS): add --insecure
+# private CA / manual certificate: add --cacert ca.pem
+```
+
 ### Important: the platform's terminal is not the VPS
 
 A hosted platform's built-in terminal or filesystem tools continue to run **on the

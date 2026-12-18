@@ -131,6 +131,18 @@ sudo uaeg status
 sudo uaeg doctor
 ```
 
+Then prove the FULL MCP path — the exact wire flow a hosted platform takes (official
+MCP SDK client: initialize, all 13 tools, every credential presentation) — from the
+VPS itself or any machine that can reach it
+([`scripts/verify_mcp_access.py`](scripts/verify_mcp_access.py); exit code 0 means
+"ready to wire into the platform"):
+
+```bash
+/opt/uaeg/.venv/bin/python scripts/verify_mcp_access.py \
+    https://gw.example.com:3902/mcp --key <UAEG_AGENT_KEY>
+# add --insecure for a self-signed certificate, --cacert ca.pem for a private CA
+```
+
 Upgrading is one command with one file you download **once**: since v0.4.0 the release's
 `install.sh` asset is a unified installer + verified upgrade bootstrap — it embeds the trusted
 release keyring, fetches and Ed25519-verifies each release's signed manifest, then runs the
