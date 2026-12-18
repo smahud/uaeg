@@ -33,6 +33,7 @@ from .config import Config, ConfigError
 from .dashboard import build_dashboard_asgi_app
 from .db import Store
 from .logging_util import setup_logging
+from .netinfo import start_background_refresher, stop_background_refresher
 from .runtime import Runtime
 from .tlsutil import (
     ensure_self_signed,
@@ -438,6 +439,15 @@ async def _amain(config: Config) -> int:
     except Exception:  # noqa: BLE001 - the probe logs its own failures
         pass
 
+    # Network-address pre-detection (2026-12-18): the service learns its
+    # local IPv4 / public IPv4 / public IPv6 immediately and re-checks
+    # every minute on a daemon thread, persisting the snapshot under the
+    # data directory. ``uaeg generate`` then renders the addresses the
+    # SERVICE observed without probing anything itself. The thread runs
+    # detached from the event loop: a slow provider timeout can never
+    # delay a request or startup.
+    start_background_refresher()
+
     # Retention (B-11/C4/R-06): ONE bounded pass at startup, then the
     # periodic loop below keeps a long-lived service storage-bounded
     # without requiring a restart. Never deletes active job output.
@@ -609,6 +619,11 @@ async def _amain(config: Config) -> int:
     try:
         await stop
     finally:
+        # Netinfo refresher first: same immediate-cancel semantics as the
+        # retention loop (its in-flight cycle is best-effort and must not
+        # hold the shutdown), and a stopped service must stop rewriting
+        # the snapshot the CLI would otherwise trust.
+        stop_background_refresher()
         # Graceful shutdown: stop the periodic retention pass FIRST (R-06 -
         # its cancellation is immediate; a final pass against a closing
         # store would be a race), then the listeners. The bounded wait lets

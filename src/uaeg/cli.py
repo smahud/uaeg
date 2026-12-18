@@ -28,10 +28,13 @@ import ssl
 import sys
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import __version__, paths, security
 from .config import Config, ConfigError, PERMISSION_MODES
+
+if TYPE_CHECKING:  # pragma: no cover - import-time typing only
+    from .netinfo import NetInfo
 
 OK = "\u2713"   # check mark
 FAIL = "\u2717"  # cross mark
@@ -155,6 +158,69 @@ def cmd_init(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 # generate / keys
 # ----------------------------------------------------------------------
+def _address_block(cfg: "Config | None", info: "NetInfo | None") -> tuple[list[str], str]:
+    """Address lines + endpoint URL for every freshly minted secret.
+
+    2026-12-18: the three families (local IPv4, public IPv4, public IPv6)
+    come from the service's pre-detected snapshot - refreshed every minute
+    by the background netinfo thread while ``uaeg serve`` runs - so the
+    operator can point the client at the right listener immediately. When
+    the service is down a one-shot live detection fills in instead, and
+    when detection itself is impossible the lines degrade to explicit
+    ``unavailable (...)`` placeholders (never blank, never guessed).
+
+    Endpoint preference: an operator-pinned ``public_host`` (a real domain
+    or address, i.e. anything but the ``localhost`` default) always wins -
+    the certificate is issued for it; otherwise the best DETECTED address
+    is used (public IPv4, then public IPv6, then local IPv4) so a default
+    install shows a usable URL instead of ``https://localhost:3902/mcp``.
+    """
+    from . import netinfo as _netinfo
+    from .tlsutil import url_host
+
+    scheme = (
+        "http" if os.environ.get("UAEG_DEV_INSECURE_HTTP") == "1" else "https"
+    )
+    pinned = (cfg.public_host or "").strip() if cfg is not None else ""
+    if cfg is not None:
+        port = cfg.mcp.port
+    else:
+        from .config import DEFAULT_MCP_PORT
+
+        port = DEFAULT_MCP_PORT
+
+    lines = [
+        f"  Local IPv4  : {info.local_ipv4 if info and info.local_ipv4 else 'unavailable (no local IPv4 route)'}",
+        f"  Public IPv4 : {info.public_ipv4 if info and info.public_ipv4 else 'unavailable (no outbound HTTPS)'}",
+        f"  Public IPv6 : {info.public_ipv6 if info and info.public_ipv6 else 'unavailable (no IPv6 connectivity)'}",
+    ]
+
+    if pinned and pinned != "localhost":
+        url = f"{scheme}://{url_host(pinned)}:{port}/mcp"
+    else:
+        ip = _netinfo.best_endpoint_ip(info)
+        if ip is not None:
+            url = f"{scheme}://{url_host(ip)}:{port}/mcp"
+        elif cfg is not None:
+            url = cfg.mcp_url()
+        else:
+            url = (
+                f"{scheme}://<Server_IP_Address>:{port}/mcp "
+                "(config not found - run uaeg init or install.sh)"
+            )
+    return lines, url
+
+
+def _current_netinfo() -> "NetInfo | None":
+    """Best-effort snapshot for CLI display (never raises)."""
+    from . import netinfo as _netinfo
+
+    try:
+        return _netinfo.effective_netinfo()
+    except Exception:  # noqa: BLE001 - display must never break key creation
+        return None
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     store = _store()
     name = (args.name or "").strip() or security.default_agent_name()
@@ -168,14 +234,16 @@ def cmd_generate(args: argparse.Namespace) -> int:
     )
     try:
         cfg = _load_config()
-        url = cfg.mcp_url()
     except ConfigError:
-        url = "https://<HOST>:3902/mcp (config not found - run uaeg init or install.sh)"
+        cfg = None
+    lines, url = _address_block(cfg, _current_netinfo())
     print(f"Agent key created: {material.name}  ({material.key_id})")
     print()
     print("  Secret (shown ONCE, store it now):")
     print(f"    {material.secret}")
     print()
+    for line in lines:
+        print(line)
     print(f"  MCP endpoint : {url}")
     print("  Header       : Authorization: Bearer <secret>")
     print(f"  Permissions  : {args.permissions}")
@@ -238,6 +306,14 @@ def cmd_keys(args: argparse.Namespace) -> int:
         store.revoke_key(args.key_id)
         print(f"rotated {args.key_id} -> {material.key_id} ({material.name})")
         print(f"  new secret (shown ONCE): {material.secret}")
+        try:
+            cfg = _load_config()
+        except ConfigError:
+            cfg = None
+        lines, url = _address_block(cfg, _current_netinfo())
+        for line in lines:
+            print(line)
+        print(f"  MCP endpoint : {url}")
         return 0
     print(f"error: unknown keys action: {action}")
     return 2
