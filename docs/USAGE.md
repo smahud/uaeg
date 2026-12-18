@@ -29,12 +29,31 @@ Agent key created: my-agent  (k-1a2b3c4d5e6f)
   Secret (shown ONCE, store it now):
     uaeg_Qm7zK4pLxV2nR8tWcYb3HfDjS6gN1aEu5oPiT0hZqwe
 
-  MCP endpoint : https://gw.example.com:3902/mcp
+  Local IPv4  : 192.16.90.111
+  Public IPv4 : 103.109.100.111
+  Public IPv6 : 1001:899:87fa::99
+  MCP endpoint : https://103.109.100.111:3902/mcp
   Header       : Authorization: Bearer <secret>
   Permissions  : all
 ```
 
 (Output is illustrative.) Key IDs are `k-` followed by 12 hex characters.
+
+The address block shows every address family the server can be reached on:
+the local/LAN address of the interface UAEG is deployed on, the public IPv4
+the Internet sees, and the public IPv6 when the host has one. The service
+pre-detects all three at startup and re-checks them every minute in the
+background, so `generate` renders them without probing anything itself
+(and falls back to a one-shot live detection when the service is down).
+Use the address that matches where your client runs: public addresses for
+remote clients, the local IPv4 for LAN/VPN/docker clients.
+
+`MCP endpoint` is built from the best DETECTED address (public IPv4, then
+public IPv6, then local IPv4) whenever `public_host` is still the default
+`localhost` — but if you configured a real domain (`--domain` /
+`public_host`, e.g. for certbot TLS), the domain wins, because the
+certificate is issued for it. IPv6 endpoints appear in bracketed form
+(`https://[2001:db8::1]:3902/mcp`).
 
 Facts worth knowing:
 

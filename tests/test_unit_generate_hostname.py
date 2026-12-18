@@ -6,12 +6,19 @@ the static "Unnamed agent" label. The dashboard key-creation endpoint
 shares the same default. Resolution: ``socket.gethostname()`` ->
 ``os.uname().nodename`` -> static fallback (also Windows-portable: on
 Windows ``os.uname`` does not exist and only the first source applies).
+
+All cmd_generate paths here also render the netinfo address block
+(2026-12-18); ``_current_netinfo`` is monkeypatched to ``None`` so these
+tests stay hermetic (no network probes) and assert only the key-name
+behavior.
 """
 
 from __future__ import annotations
 
 import argparse
 import types
+
+import pytest
 
 from uaeg import paths, security
 from uaeg.cli import build_parser, cmd_generate
@@ -65,6 +72,12 @@ def test_default_agent_name_is_never_empty():
 # ----------------------------------------------------------------------
 # CLI wiring: parser default + cmd_generate end-to-end
 # ----------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _hermetic_netinfo(monkeypatch):
+    # Key-name tests must not probe the network for the address block.
+    monkeypatch.setattr("uaeg.cli._current_netinfo", lambda: None)
+
+
 def test_generate_parser_name_defaults_to_none():
     # None means "resolve from the hostname at run time", not a static label.
     args = build_parser().parse_args(["generate"])

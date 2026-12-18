@@ -8,7 +8,12 @@ native capabilities of the server, up to and including root.
 
 [![CI](https://github.com/smahud/uaeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/smahud/uaeg/actions/workflows/ci.yml)
 
-**Current release: v1.1.4** (tag `v1.1.4`); **main is preparing v1.1.5** — the
+**Current release: v1.1.6** (tag `v1.1.6`) — the 2026-12-18 detected-address
+display in `uaeg generate`/`keys rotate`: every newly minted secret is printed with
+the server's live addresses (local IPv4, public IPv4, public IPv6 when present),
+pre-detected at service startup and re-checked every minute in the background, with
+the MCP endpoint URL built from the best detected address (an operator-pinned domain
+always wins); the
 2026-12-18 fleet-simulation reliability gate
 ([fleet report](report/FLEET_SIMULATION_100ENV_2026-12-18.md)): every CI run stands
 up 100 fully isolated "server × client via uaeg" virtual environments and requires
@@ -124,6 +129,12 @@ sudo ./install.sh --domain gw.example.com   # see docs/INSTALL.md for all option
 sudo uaeg generate                           # key name defaults to the server hostname
 sudo uaeg generate --name "my-agent"         # or an explicit name; secret printed once
 ```
+
+`generate` prints the secret exactly once together with the server's detected
+addresses — local IPv4 (LAN/VPN), public IPv4 and public IPv6 when available —
+pre-detected at service startup and re-checked every minute in the background,
+plus the matching MCP endpoint URL (a configured domain wins over raw
+addresses; otherwise the best detected address is used).
 
 Configure the hosted agent with:
 

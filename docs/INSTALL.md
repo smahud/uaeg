@@ -148,6 +148,11 @@ uaeg doctor                             # full diagnostics
 uaeg generate --name "first-agent"      # create your first key (secret shown once)
 ```
 
+`uaeg generate` also prints the server's detected addresses — local IPv4,
+public IPv4 and public IPv6 (when the host has it) — refreshed every minute
+by the running service, and builds the MCP endpoint URL from the best one
+(your `--domain` always wins when it is set).
+
 Then connect an agent: [USAGE.md](./USAGE.md).
 
 ## Firewall notes
