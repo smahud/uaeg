@@ -8,7 +8,10 @@ native capabilities of the server, up to and including root.
 
 [![CI](https://github.com/smahud/uaeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/smahud/uaeg/actions/workflows/ci.yml)
 
-**Current release: v1.1.6** (tag `v1.1.6`) — the 2026-12-18 detected-address
+**Current release: v1.1.7** (tag `v1.1.7`) — the 2026-12-25 production-hardening fixes
+for the runtime, dashboard and upgrade chain
+([report](report/PRODUCTION_HARDENING_2026-12-25.md), including the behaviour changes
+to check before upgrading); building on the 2026-12-18 detected-address
 display in `uaeg generate`/`keys rotate`: every newly minted secret is printed with
 the server's live addresses (local IPv4, public IPv4, public IPv6 when present),
 pre-detected at service startup and re-checked every minute in the background, with
