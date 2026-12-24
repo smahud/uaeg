@@ -165,7 +165,8 @@ def read_cache(max_age_s: float = CACHE_TTL_S) -> NetInfo | None:
         info = NetInfo.from_dict(raw)
     except (OSError, ValueError):
         return None
-    if info.age() > max_age_s:
+    # A future stamp (clock stepped back) must not look fresh forever.
+    if not -max_age_s <= info.age() <= max_age_s:
         return None
     return info
 
@@ -299,8 +300,16 @@ class NetInfoRefresher:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
+                previous = self.latest
                 info = self._cycle()
-                log.info(
+                changed = previous is None or (
+                    (info.local_ipv4, info.public_ipv4, info.public_ipv6)
+                    != (previous.local_ipv4, previous.public_ipv4, previous.public_ipv6)
+                )
+                # Every minute at INFO would be 1440 identical journal lines
+                # per day; only a change is news.
+                log.log(
+                    logging.INFO if changed else logging.DEBUG,
                     "netinfo: local=%s public_v4=%s public_v6=%s",
                     info.local_ipv4, info.public_ipv4, info.public_ipv6,
                 )

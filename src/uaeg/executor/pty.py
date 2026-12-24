@@ -38,6 +38,7 @@ from typing import Any
 
 from .. import security as _security
 from ..db import Store
+from .textpage import decode_page
 
 log = logging.getLogger("uaeg.pty")
 
@@ -79,6 +80,11 @@ _EXITED_GRACE_S = 60.0
 # input beyond this cap is rejected so a stalled session cannot grow without
 # bound (mirrors the sync-exec output cap of 1 MiB).
 _MAX_PENDING_INPUT = 1 << 20
+
+# Upper bound on the final output drain. A surviving background child that
+# keeps writing to the terminal could otherwise feed the drain loop forever -
+# on the event loop. Far above the kernel's own pty buffering.
+_MAX_FINAL_DRAIN = 1 << 20
 
 #: R-07 (re-audit 2026-12-13): internal session variable injected by the
 #: session manager. A caller-provided value would be an override of an
@@ -187,7 +193,11 @@ class TerminalSession:
         end = min(start + limit, self._total_bytes)
         chunk = bytes(self._buffer[start - self.base_seq : end - self.base_seq])
         truncated = since_seq < self.base_seq
-        return chunk.decode("utf-8", errors="replace"), end, truncated
+        text, consumed = decode_page(
+            chunk, limit,
+            more_expected=end < self._total_bytes or not self.closed,
+        )
+        return text, start + consumed, truncated
 
     def _set_exit_code(self, status: int) -> None:
         """Record the child's exit status from a waitpid() result."""
@@ -422,6 +432,10 @@ class SessionManager:
                     os.close(slave_fd)
                 if cwd:
                     os.chdir(cwd)
+                # Python ignores SIGPIPE/SIGXFSZ and ignored signals survive
+                # exec: restore the defaults (see _jobwrap).
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
                 os.execve(argv[0], argv, child_env)
             except BaseException:  # noqa: BLE001 - never propagate from child
                 os._exit(127)
@@ -540,6 +554,21 @@ class SessionManager:
             raise SessionError(
                 f"the session could not be recorded (database error): {exc}"
             ) from exc
+        # Same revocation TOCTOU guard as the job path (N8): a key revoked
+        # between authentication and this insert must not get a live shell.
+        if key_id is not None:
+            try:
+                key_row = self.store.get_key(key_id)
+            except Exception:  # noqa: BLE001 - the session is managed already
+                log.exception("session %s: revocation re-check failed", session_id[:12])
+                key_row = None
+            if key_row is not None and key_row.get("status") != "active":
+                self._signal_if_proven(session, signal.SIGKILL)
+                self._mark_exited(session)
+                raise SessionError(
+                    "the key was revoked while the session was being created; "
+                    "the session was terminated"
+                )
         log.info(
             "session %s opened (pid %d, %s)",
             session_id[:12],
@@ -739,7 +768,11 @@ class SessionManager:
         written = session.write(payload.encode("utf-8"))
         if session._pending:
             self._arm_input_drain(session)
-        self.store.update_session(session_id, touch=True)
+        try:
+            self.store.update_session(session_id, touch=True)
+        except Exception:  # noqa: BLE001 - the input WAS delivered; an error
+            # here would make the agent retry and run the command twice.
+            log.exception("session %s: activity stamp failed", session_id[:12])
         return {
             "session_id": session_id,
             "bytes_written": written,
@@ -839,8 +872,10 @@ class SessionManager:
             try:
                 await self.close(session.session_id)
                 count += 1
-            except SessionError:
-                pass
+            except Exception:  # noqa: BLE001 - containment must reach EVERY one
+                log.exception(
+                    "containment: could not close session %s", session.session_id[:12]
+                )
         return count
 
     async def terminate_by_id(self, session_id: str) -> dict[str, Any]:
@@ -890,7 +925,8 @@ class SessionManager:
             pass
 
     def _drain_and_close(self, session: TerminalSession) -> None:
-        while True:
+        drained = 0
+        while drained < _MAX_FINAL_DRAIN:
             try:
                 data = os.read(session.master_fd, _READ_CHUNK)
             except OSError:
@@ -898,6 +934,7 @@ class SessionManager:
             if not data:
                 break
             session.feed(data)
+            drained += len(data)
         self._mark_exited(session)
 
     def _mark_exited(self, session: TerminalSession) -> None:
@@ -950,6 +987,17 @@ class SessionManager:
                     session._reaper.cancel()
                 except RuntimeError:  # event loop already closed
                     pass
+            # v0.3.4: the closed session STAYS in self.sessions for a grace
+            # window so the agent can read the final output chunk and the
+            # exit code (get() also drops expired entries lazily). Armed
+            # HERE because loop.call_later is not thread-safe and
+            # _mark_exited also runs on termination worker threads.
+            if loop is not None and loop.is_running():
+                loop.call_later(
+                    _EXITED_GRACE_S, self.sessions.pop, session.session_id, None
+                )
+            else:
+                self.sessions.pop(session.session_id, None)
 
         # remove_reader/os.close must happen on the loop thread (or when the
         # loop is already gone, e.g. during test teardown).
@@ -966,26 +1014,13 @@ class SessionManager:
         else:
             _close_fd()
 
-        self.store.update_session(session.session_id, status="closed", closed=True)
+        try:
+            self.store.update_session(session.session_id, status="closed", closed=True)
+        except Exception:  # noqa: BLE001 - the process IS gone; finish cleanup
+            log.exception("session %s: closed state not recorded", session.session_id[:12])
         # P1-1: the identity stamps are only needed while the process may
         # still be signalled; the session is finalized now.
         self._remove_identity_stamps(session.session_id)
-        # v0.3.4: the closed session STAYS in self.sessions for a grace
-        # window so the agent can read the final output chunk and the exit
-        # code. Drop it after the window (on-loop timer when possible; get()
-        # also lazily drops expired entries as a safety net).
-        if loop is not None:
-            try:
-                if loop.is_running():
-                    loop.call_later(
-                        _EXITED_GRACE_S, self.sessions.pop, session.session_id, None
-                    )
-                else:
-                    self.sessions.pop(session.session_id, None)
-            except RuntimeError:
-                self.sessions.pop(session.session_id, None)
-        else:
-            self.sessions.pop(session.session_id, None)
         log.info(
             "session %s closed (exit %s)", session.session_id[:12], session.exit_code
         )
@@ -1077,8 +1112,12 @@ class SessionManager:
 
     async def shutdown(self) -> None:
         sessions = list(self.sessions.values())
-        for session in sessions:
-            await asyncio.to_thread(self._terminate, session)
+        # In parallel: one stubborn session takes up to ~3.5 s, and a serial
+        # walk over max_sessions would outlast the unit's TimeoutStopSec.
+        await asyncio.gather(
+            *(asyncio.to_thread(self._terminate, s) for s in sessions),
+            return_exceptions=True,
+        )
         # _terminate reaps the children; cancel any reapers still pending so
         # the event loop is not left with dangling tasks.
         for session in sessions:

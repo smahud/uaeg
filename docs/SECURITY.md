@@ -253,7 +253,14 @@ The CI pipeline that gates every release enforces:
   final audit, N4).** Revoking a key now also terminates its in-flight
   synchronous `shell_exec` processes (previously only PTY sessions and
   background jobs), with the same (boot_id, pid_start) identity proof
-  before any signal.
+  before any signal. Since 2026-12-25 this also holds for the CLI path
+  (`uaeg keys revoke`), which previously left such a command running for up
+  to an hour.
+- **A passwordless dashboard only answers to its own names (2026-12-25).**
+  Requests must address it by IP literal, `localhost`, `public_host`, the
+  machine's hostname or the configured bind; any other `Host` gets `403`.
+  This closes DNS rebinding, where a hostile web page opened by the operator
+  could create agent keys. With a password set nothing changes.
 - **Login throttling aggregates IPv6 sources per /64 (2026-12-13 final
   audit, F2).** A public IPv6 bind previously gave an address-rotating
   attacker a fresh failure budget per attempt; the lockout now engages

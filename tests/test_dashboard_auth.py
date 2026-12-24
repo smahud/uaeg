@@ -304,7 +304,7 @@ def test_wildcard_bind_requires_allow_public_and_tls():
 # app-level: legacy mode (no password, private bind)
 # ----------------------------------------------------------------------
 async def test_legacy_mode_without_password_serves_dashboard(legacy_app):
-    async with _client(legacy_app["app"]) as client:
+    async with _client(legacy_app["app"], "http://localhost") as client:
         resp = await client.get("/")
         assert resp.status_code == 200
         assert "UAEG" in resp.text
@@ -314,7 +314,7 @@ async def test_legacy_mode_without_password_serves_dashboard(legacy_app):
 
 
 async def test_legacy_mode_login_page_redirects_to_dashboard(legacy_app):
-    async with _client(legacy_app["app"]) as client:
+    async with _client(legacy_app["app"], "http://localhost") as client:
         # /login exists but there is nothing to log in to yet
         resp = await client.get("/login", follow_redirects=False)
         # no password configured: the login page is not meaningful;

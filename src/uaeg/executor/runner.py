@@ -61,12 +61,38 @@ class _CappedBuffer:
         return self.total > self.held
 
 
+#: Readers of pipes still held open by daemonized children (strong references:
+#: the event loop itself only keeps weak ones).
+_BACKGROUND_PUMPS: set[asyncio.Task] = set()
+
+
 async def _pump(stream: asyncio.StreamReader, buf: _CappedBuffer) -> None:
     while True:
         chunk = await stream.read(65536)
         if not chunk:
             return
         buf.feed(chunk)
+
+
+async def _wait_exit(proc: asyncio.subprocess.Process, timeout: float) -> bool:
+    """Wait for the PROCESS to exit; False on timeout.
+
+    On several CPython 3.11/3.12 releases ``proc.wait()`` also waits for the
+    pipes to close, so `server &` (a child inheriting stdout) blocked until
+    the full timeout and was then killed with its process group. The
+    returncode is set the moment the process itself exits - check it too.
+    """
+    waiter = asyncio.ensure_future(proc.wait())
+    deadline = time.monotonic() + timeout
+    try:
+        while proc.returncode is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.wait({waiter}, timeout=min(0.1, remaining))
+        return True
+    finally:
+        waiter.cancel()
 
 
 async def run_command(
@@ -104,7 +130,8 @@ async def run_command(
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-    except (NotADirectoryError, FileNotFoundError, PermissionError, OSError) as exc:
+    except (OSError, ValueError) as exc:
+        # ValueError: NUL byte in the command/env or an illegal env name.
         return ExecResult(
             exit_code=None,
             stdout="",
@@ -132,30 +159,30 @@ async def run_command(
         The process exiting does NOT mean its output was read yet - data can
         still sit in the pipe buffer. Only if inherited writers (e.g. daemonized
         children) keep the pipe open do we stop waiting after `timeout` seconds.
+
+        The pumps are then left running as DISCARDING readers until EOF.
+        Cancelling them stopped all reading: a daemon started with `cmd &`
+        blocked forever once the pipe filled, and its two descriptors stayed
+        open in the server even after the daemon had exited.
         """
         try:
-            await asyncio.wait_for(asyncio.gather(*pumps), timeout=timeout)
-        except asyncio.TimeoutError:
+            await asyncio.wait(pumps, timeout=timeout)
+        finally:
             for pump in pumps:
-                pump.cancel()
-            await asyncio.gather(*pumps, return_exceptions=True)
+                if not pump.done():
+                    _BACKGROUND_PUMPS.add(pump)
+                    pump.add_done_callback(_BACKGROUND_PUMPS.discard)
+        for buf in (out_buf, err_buf):
+            buf.cap = buf.held  # result is final: retain nothing more
 
     timed_out = False
     try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout_s)
-    except asyncio.TimeoutError:
-        timed_out = True
-        _kill_process_group(proc.pid)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            proc.kill()
-            try:
-                # Bounded even after SIGKILL: a child stuck in D-state must
-                # not pin the request forever (report no exit code instead).
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                pass
+        if not await _wait_exit(proc, timeout_s):
+            timed_out = True
+            _kill_process_group(proc.pid)
+            # Bounded even after SIGKILL: a child stuck in D-state must not
+            # pin the request forever (report no exit code instead).
+            await _wait_exit(proc, 15)
     except asyncio.CancelledError:
         # N1 (final audit 2026-12-13): the request task is being torn down
         # (MCP client disconnect, service shutdown grace period). The
@@ -166,8 +193,8 @@ async def run_command(
         # unwinds (the tool layer records the audit row on the way out).
         _kill_process_group(proc.pid)
         try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+            await _wait_exit(proc, 5)
+        except asyncio.CancelledError:
             pass
         raise
     finally:

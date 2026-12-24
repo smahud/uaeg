@@ -100,6 +100,11 @@ def main() -> int:
                         os.close(fd)
                     except OSError:
                         pass
+            # Python ignores SIGPIPE/SIGXFSZ and ignored signals survive
+            # exec: restore the defaults so pipelines (`yes | head`) end
+            # exactly like in a normal shell (subprocess does the same).
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
             os.execvp(command[0], command)
         except Exception as exc:  # noqa: BLE001 - must never propagate
             sys.stderr.write(f"jobwrap: exec failed: {exc}\n")
@@ -161,13 +166,12 @@ def main() -> int:
         handle, stream = streams[fd]
         if written[stream] < cap:
             room = cap - written[stream]
-            chunk = data[:room]
             try:
-                handle.write(chunk)
+                stored = handle.write(data[:room]) or 0
             except OSError:
-                pass
-            written[stream] += len(chunk)
-            discarded[stream] += len(data) - len(chunk)
+                stored = 0  # e.g. disk full: reported as truncated below
+            written[stream] += stored
+            discarded[stream] += len(data) - stored
         else:
             discarded[stream] += len(data)
 

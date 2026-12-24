@@ -7,6 +7,7 @@ Standard production layout (created by install.sh):
     - uaeg.db                                 SQLite database
     - jobs/<job_id>/{stdout,stderr,exit}      background job artifacts
     - tls/self-signed.{crt,key}               generated self-signed certificate
+    - execs/<key_id>/                         in-flight sync command markers
     - sessions/                               reserved (session records live
                                                in the database; kept for
                                                layout compatibility)
@@ -44,6 +45,11 @@ def jobs_dir() -> Path:
 
 def sessions_dir() -> Path:
     return data_dir() / "sessions"
+
+
+def execs_dir() -> Path:
+    """Identity markers of in-flight synchronous commands (runtime only)."""
+    return data_dir() / "execs"
 
 
 def tls_dir() -> Path:

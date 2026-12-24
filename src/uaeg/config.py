@@ -11,7 +11,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
-from dataclasses import asdict, dataclass, field, replace
+import socket
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,24 @@ TLS_MODES = ("certbot", "manual", "self-signed")
 PERMISSION_MODES = ("all", "restricted")
 
 WILDCARD_BINDS = ("0.0.0.0", "::", "*")
+
+
+def is_wildcard_bind(bind: str) -> bool:
+    """True when a listener bind reaches ALL interfaces, in ANY spelling.
+
+    Comparing against the three usual literals let equivalent spellings
+    (``""``, ``"::0"``, ``"0"``) slip past the public-dashboard guards.
+    """
+    if not bind or bind in WILDCARD_BINDS:
+        return True
+    try:
+        return ipaddress.ip_address(bind).is_unspecified
+    except ValueError:
+        pass
+    try:  # legacy numeric IPv4 forms the resolver still accepts: "0", "0x0"
+        return socket.inet_aton(bind) == b"\0\0\0\0"
+    except OSError:
+        return False
 
 
 def _is_loopback_bind(bind: str) -> bool:
@@ -163,7 +182,12 @@ class Config:
         target = Path(path) if path else paths.config_path()
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        # fsync before the rename: after a power loss the service must find
+        # the old or the new configuration, never an empty file.
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(self.to_dict(), indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         # F3 (final audit 2026-12-13): restrict permissions on the TEMP file
         # BEFORE the atomic rename - previously the config was briefly
         # published with the umask default (typically 0644) on every save,
@@ -185,14 +209,18 @@ class Config:
         from . import paths
 
         target = Path(path) if path is not None else paths.config_path()
-        if not target.exists():
+        try:
+            raw = target.read_text(encoding="utf-8")
+        except FileNotFoundError:
             raise ConfigError(
                 f"Configuration file not found: {target}\n"
                 "Run the installer (sudo ./install.sh) or create one with: "
                 "uaeg init"
-            )
+            ) from None
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"Configuration file {target} cannot be read: {exc}") from exc
         try:
-            data = json.loads(target.read_text(encoding="utf-8"))
+            data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ConfigError(f"Configuration file {target} is not valid JSON: {exc}") from exc
         if not isinstance(data, dict):
@@ -232,6 +260,8 @@ class Config:
         if not self.public_host or not isinstance(self.public_host, str):
             raise ConfigError("public_host must be a non-empty string (domain or public IP)")
 
+        self._check_types()
+
         if self.tls.mode not in TLS_MODES:
             raise ConfigError(f"tls.mode must be one of {TLS_MODES} (got {self.tls.mode!r})")
         if self.tls.mode == "manual":
@@ -244,20 +274,21 @@ class Config:
         if self.tls.mode == "certbot" and self.public_host in ("localhost",):
             raise ConfigError("tls.mode 'certbot' requires a real public_host domain")
 
-        if self.dashboard.bind in WILDCARD_BINDS and not self.dashboard.allow_public:
+        public_dashboard = is_wildcard_bind(self.dashboard.bind)
+        if public_dashboard and not self.dashboard.allow_public:
             raise ConfigError(
                 "Refusing to bind the dashboard to all interfaces without an "
                 "explicit opt-in. Bind it to a LAN IP or 127.0.0.1, or set "
                 "dashboard.allow_public=true (a dashboard password via "
                 "'sudo uaeg pass' and dashboard.tls=true are required as well)."
             )
-        if self.dashboard.bind in WILDCARD_BINDS and not self.dashboard.tls:
+        if public_dashboard and not self.dashboard.tls:
             raise ConfigError(
                 "A public dashboard bind requires dashboard.tls=true: external "
                 "dashboard access must go through HTTPS. Enable TLS (the same "
                 "certificate as the MCP listener is used) and try again."
             )
-        if self.dashboard.bind in WILDCARD_BINDS:
+        if public_dashboard:
             warnings.append(
                 "Dashboard is bound to ALL interfaces (public). Login with the "
                 "dashboard password is enforced; a password must exist or the "
@@ -370,6 +401,42 @@ class Config:
                 )
         return warnings
 
+    def _check_types(self) -> None:
+        """Reject mistyped values with a ConfigError.
+
+        They used to surface as a raw TypeError traceback - or not at all:
+        ``"allow_public": "false"`` is a truthy string and enabled the flag.
+        """
+        for section in ("mcp", "dashboard", "tls", "exec"):
+            values = getattr(self, section)
+            defaults = type(values)()
+            for item in fields(values):
+                default = getattr(defaults, item.name)
+                value = getattr(values, item.name)
+                if isinstance(default, bool):
+                    ok, want = isinstance(value, bool), "true or false"
+                elif isinstance(default, int):
+                    # Durations may be fractional; counts and sizes may not.
+                    duration = item.name.endswith("_s")
+                    ok = isinstance(
+                        value, (int, float) if duration else int
+                    ) and not isinstance(value, bool)
+                    want = "a number" if duration else "an integer"
+                elif isinstance(default, str):
+                    ok, want = isinstance(value, str), "a string"
+                elif isinstance(default, list):
+                    ok = isinstance(value, list) and all(
+                        isinstance(entry, str) for entry in value
+                    )
+                    want = "a list of strings"
+                else:  # optional path (tls.cert / tls.key)
+                    ok = value is None or isinstance(value, str)
+                    want = "a string or null"
+                if not ok:
+                    raise ConfigError(
+                        f"{section}.{item.name} must be {want} (got {value!r})"
+                    )
+
     def mcp_url(self) -> str:
         # Plain HTTP ONLY behind the explicit development escape hatch; the
         # advertised URL must match what the listener actually serves.
@@ -391,11 +458,9 @@ class Config:
         configured bind - the probe host is never shown as the exposure.
         """
         bind = self.mcp.bind
-        if bind in ("0.0.0.0", "*", ""):
-            return "127.0.0.1"
-        if bind == "::":
-            return "::1"
-        return bind
+        if not is_wildcard_bind(bind):
+            return bind
+        return "::1" if ":" in bind else "127.0.0.1"
 
     def health_url(self, host: str | None = None) -> str:
         """Single source of truth for the /healthz URL (A1).

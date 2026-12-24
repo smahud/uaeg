@@ -65,7 +65,8 @@ Read it before trusting the gateway with anything important.
     but redaction is pattern-based, not a guarantee — a secret in a shape the redactor does
     not recognize still lands in the log, and raw job output files under
     `/var/lib/uaeg/jobs/` are never altered. Environment variable *values* are not logged
-    ([SECURITY.md](./SECURITY.md#secret-redaction-in-logs)).
+    ([SECURITY.md](./SECURITY.md#secret-redaction-in-logs)). Stored command text is
+    capped at 65,536 characters; longer commands keep their head plus a truncation marker.
 12. **Self-signed certificates are rejected by most hosted clients.** Self-signed mode is
     for local testing only. Real deployments need a domain plus certbot, or trusted manual
     certificates (FR-017, [CONFIGURATION.md](./CONFIGURATION.md#tls-modes)).

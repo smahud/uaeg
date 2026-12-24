@@ -147,7 +147,10 @@ def test_terminate_key_processes_never_signals_unproven_pids(env, monkeypatch):
             lambda pid, sig: signalled.append(pid),
         )
         result = containment.terminate_key_processes(store, "key-a")
-        assert result == {"terminated_sessions": 2, "terminated_jobs": 1}
+        assert result == {
+            "terminated_sessions": 2, "terminated_jobs": 1,
+            "terminated_sync_execs": 0,
+        }
         assert signalled == [], "no unproven pid may ever be signalled"
         # rows reconciled
         assert store.get_session("sess-old")["status"] == "closed"

@@ -421,7 +421,7 @@ def test_whoami_legacy_mode_returns_payload():
         cfg.dashboard.bind = "127.0.0.1"
         runtime = Runtime(cfg, store)
         app = build_dashboard_asgi_app(runtime)
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://localhost")
         resp = client.get("/api/whoami")
         assert resp.status_code == 200
         payload = resp.json()
@@ -460,7 +460,7 @@ def test_sessions_endpoint_skips_vanished_session():
                 raise SessionError("gone")
 
         runtime.sessions = FakeSessions()  # type: ignore[assignment]
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://localhost")
         resp = client.get("/api/sessions")
         assert resp.status_code == 200
         assert resp.json()["live"] == []

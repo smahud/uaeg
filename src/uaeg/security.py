@@ -143,10 +143,13 @@ def _redact_short_flag_pw(m: "re.Match[str]") -> str:
 
 
 _REDACTION_RULES: list[tuple[re.Pattern[str], str | "re.Match[str]"]] = [
-    # PEM private key blocks (multiline) - mask the whole block
+    # PEM private key blocks (multiline) - mask the whole block. An
+    # UNTERMINATED block is masked to the end of the text: output previews
+    # are cut to 2 KiB before redaction, so the END line of any real RSA key
+    # is usually missing and the key material used to be persisted verbatim.
     (
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
             re.DOTALL,
         ),
         "<redacted private key>",
@@ -159,9 +162,12 @@ _REDACTION_RULES: list[tuple[re.Pattern[str], str | "re.Match[str]"]] = [
         ),
         _redact_auth_header,
     ),
-    # Credential-bearing URLs: scheme://user:password@host -> mask password
+    # Credential-bearing URLs: scheme://user:password@host -> mask password.
+    # The scheme length is BOUNDED: an unbounded run is quadratic on long
+    # hyphen/dot-separated text (80 KB took ~27 s) and, because redaction
+    # runs on the event loop, froze the whole gateway.
     (
-        re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^:/@\s'\"]+):([^@/\s'\"]{3,})@"),
+        re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,31}://[^:/@\s'\"]+):([^@/\s'\"]{3,})@"),
         _redact_url_password,
     ),
     # Well-known token shapes

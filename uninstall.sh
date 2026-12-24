@@ -126,6 +126,20 @@ if command -v flock >/dev/null 2>&1; then
   fi
 fi
 
+# Without --purge the data and configuration are promised to survive, but
+# removing the install dir takes everything nested inside it along.
+if [[ $PURGE -ne 1 ]]; then
+  _root="$(readlink -f "$INSTALL_DIR" 2>/dev/null || echo "$INSTALL_DIR")"
+  for _kept in "$DATA_DIR" "$CONFIG_DIR"; do
+    _real="$(readlink -f "$_kept" 2>/dev/null || echo "$_kept")"
+    if [[ -e "$_kept" && "$_real/" == "$_root/"* ]]; then
+      echo "ERROR: $_kept is inside the install dir $INSTALL_DIR and would be deleted with it." >&2
+      echo "Move it elsewhere first, or use --purge to remove everything. NOTHING was changed." >&2
+      exit 1
+    fi
+  done
+fi
+
 say "stopping and removing the UAEG service"
 # P3 (F-11): on hosts with BOTH systemctl and rc-service present (some
 # containers/migration setups) the OpenRC artifacts were never removed -

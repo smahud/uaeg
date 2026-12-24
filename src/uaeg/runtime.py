@@ -10,8 +10,10 @@ import logging
 import os
 import signal
 import time
+from pathlib import Path
 from typing import Any
 
+from . import containment
 from .config import Config
 from .db import Store
 from .executor.jobs import JobManager
@@ -34,7 +36,7 @@ class _SyncExec:
     finally when the execution ends.
     """
 
-    __slots__ = ("runtime", "key_id", "pid", "pid_start", "active")
+    __slots__ = ("runtime", "key_id", "pid", "pid_start", "active", "marker")
 
     def __init__(self, runtime: "Runtime", key_id: str | None):
         self.runtime = runtime
@@ -42,15 +44,32 @@ class _SyncExec:
         self.pid: int | None = None
         self.pid_start: int | None = None
         self.active = False
+        self.marker: Path | None = None
 
     def attach(self, pid: int) -> None:
         self.pid = pid
         self.pid_start = _proc_start_time(pid)
         self.active = True
+        # On-disk twin of this registration: `uaeg keys revoke` runs in
+        # ANOTHER process and can only contain what it can see. The file name
+        # carries the whole identity proof (pid, start time, boot id).
+        if self.key_id and self.pid_start is not None:
+            marker = containment.exec_marker(self.key_id, pid, self.pid_start)
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+                self.marker = marker
+            except OSError as exc:
+                log.warning("in-flight command marker not written: %s", exc)
 
     def release(self) -> None:
         """Remove the registration (call in a finally once the exec ends)."""
         self.active = False
+        if self.marker is not None:
+            try:
+                self.marker.unlink(missing_ok=True)
+            except OSError:
+                pass  # harmless: a stale marker never proves an identity
         self.runtime._sync_execs.discard(self)
 
 
