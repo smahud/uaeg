@@ -207,7 +207,7 @@ all configuration-touching Python steps run with a sanitized interpreter
 (`env -u PYTHONPATH … -P`) whose loaded `uaeg` origin is asserted. See
 docs/TROUBLESHOOTING.md and report/ROOT_CAUSE_ANALYSIS.md.
 
-**Keys 1-3 retired** (bootstrap keyring v9, 2026-12-25): their deprecation
+**Keys 1-3 retired at v1.1.8** (bootstrap keyring v9, 2026-12-25): their deprecation
 window (two minor release lines, policy below) is over, so
 `uaeg-release-1`, `-2` and `-3` are removed from the keyrings in
 `install.sh` and `upgrade.sh`, from `release/keys/` and from the release

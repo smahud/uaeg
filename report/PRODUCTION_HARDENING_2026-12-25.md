@@ -49,5 +49,5 @@ Base: `main` @ `5a556e0` (v1.1.6). No features added. Released as v1.1.7. Regres
 
 ## Open — owner decision
 
-- Key policy: resolved after v1.1.7 - keys 1-3 are retired (`docs/BOOTSTRAP.md`).
+- Key policy: resolved in v1.1.8 - keys 1-3 are retired (`docs/BOOTSTRAP.md`).
 - Not verified on real systemd, OpenRC, Alpine or RHEL hosts.
