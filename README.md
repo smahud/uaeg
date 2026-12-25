@@ -8,7 +8,8 @@ native capabilities of the server, up to and including root.
 
 [![CI](https://github.com/smahud/uaeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/smahud/uaeg/actions/workflows/ci.yml)
 
-**Current release: v1.1.7** (tag `v1.1.7`) — the 2026-12-25 production-hardening fixes
+**Current release: v1.1.8** (tag `v1.1.8`) — retires the release-signing keys 1-3
+([docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)); building on v1.1.7, the 2026-12-25 production-hardening fixes
 for the runtime, dashboard and upgrade chain
 ([report](report/PRODUCTION_HARDENING_2026-12-25.md), including the behaviour changes
 to check before upgrading); building on the 2026-12-18 detected-address
