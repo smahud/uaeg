@@ -1411,7 +1411,13 @@ def evaluate(args) -> int:
             w0, w1 = max(ds, start), min(ds + 86400, end)
             if w1 > w0:
                 exp_d = (w1 - w0 - _explained_overlap(w0, w1)) / interval_s
-                req_d = math.ceil(exp_d * METRIC_COVERAGE_FLOOR)
+                # Short first/last-day windows: the percentage tolerance is
+                # below ONE sample there, while second-truncated stamps and
+                # the midnight cut can cost one. Perfect evidence was then
+                # rejected depending on the time of day the soak started.
+                # Real holes are still caught by the gap checks below.
+                req_d = min(math.ceil(exp_d * METRIC_COVERAGE_FLOOR),
+                            int(exp_d) - 1)
                 got_d = day_counts.get(d, 0)
                 if exp_d >= 1 and got_d < req_d:
                     failures.append(f"{name} metric coverage for {d}: "

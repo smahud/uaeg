@@ -1645,6 +1645,18 @@ def test_complete_small_scale_evidence_passes(tmp_path, capsys):
     assert "RESULT: PASS" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("minutes_after_midnight", [5, 65, 90, 720, 1435])
+def test_complete_evidence_passes_at_any_time_of_day(
+        tmp_path, capsys, monkeypatch, minutes_after_midnight):
+    """Regression (CI run near midnight UTC): a short first/last UTC day
+    must not reject complete evidence."""
+    midnight = time.time() // 86400 * 86400
+    now = midnight + minutes_after_midnight * 60 + 0.37
+    monkeypatch.setattr(time, "time", lambda: now)
+    args, _, _ = _complete_fixture(tmp_path, duration_days=1.0)
+    assert evaluate(args) == 0, capsys.readouterr().out
+
+
 def test_evaluator_rejects_missing_process_metrics(tmp_path, capsys):
     args, mdir, _ = _complete_fixture(tmp_path)
     (mdir / "process.jsonl").unlink()
