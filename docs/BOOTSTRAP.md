@@ -153,11 +153,11 @@ Rotation is an **exceptional, operator-visible event**, never silent:
    This is documented in the bootstrap's own failure messages and in
    TROUBLESHOOTING.md; it is NOT part of normal upgrade flow.
 
-Current keys: `uaeg-release-1` (historical: releases <= v0.3.3),
-`uaeg-release-2` (v0.3.4 - v0.3.5), `uaeg-release-3` (v0.4.0),
-`uaeg-release-4` (v0.4.1), `uaeg-release-5` (v1.0.0 - v1.1.3),
+Trusted keys: `uaeg-release-4` (v0.4.1), `uaeg-release-5` (v1.0.0 - v1.1.3),
 `uaeg-release-6` (v1.1.4), `uaeg-release-7` (v1.1.5 - v1.1.6) and
 `uaeg-release-8` (v1.1.7+).
+Retired keys (no longer trusted): `uaeg-release-1` (releases <= v0.3.3),
+`uaeg-release-2` (v0.3.4 - v0.3.5) and `uaeg-release-3` (v0.4.0).
 Fingerprints (sha256 of the PEM, first 16 hex): see
 `bash upgrade.sh --bootstrap-info`.
 
@@ -206,6 +206,21 @@ the existing configuration is accepted BEFORE anything is replaced, and
 all configuration-touching Python steps run with a sanitized interpreter
 (`env -u PYTHONPATH … -P`) whose loaded `uaeg` origin is asserted. See
 docs/TROUBLESHOOTING.md and report/ROOT_CAUSE_ANALYSIS.md.
+
+**Keys 1-3 retired** (bootstrap keyring v9, 2026-12-25): their deprecation
+window (two minor release lines, policy below) is over, so
+`uaeg-release-1`, `-2` and `-3` are removed from the keyrings in
+`install.sh` and `upgrade.sh`, from `release/keys/` and from the release
+workflow. Consequences:
+
+- A bootstrap with keyring v9 refuses `--version` pins to **v0.4.0 and
+  older**. Use the bootstrap shipped with that release if one is ever needed.
+- Upgrades FROM those versions are unaffected: only the target release's
+  signature is checked. Offline `--rollback` is unaffected as well.
+- No refresh is required. A bootstrap downloaded earlier keeps working - and
+  keeps trusting keys 1-3 until it is replaced. The system copy
+  (`/usr/local/sbin/uaeg-upgrade`) is replaced by the next upgrade; replace
+  your own long-lived `install.sh`/`upgrade.sh` once to drop the old keys.
 
 **Rotation 7 -> 8 at v1.1.7** (bootstrap keyring v8): same operational
 shape as every prior rotation — the `uaeg-release-7` private key was not
@@ -265,10 +280,9 @@ per operator state:
 
 ### Keyring lifetime & deprecation policy (P2-8, enterprise re-audit 2026-12-13)
 
-The bootstrap keyrings are EVERGREEN: every embedded key stays trusted
-forever, so the compromise of ANY historical private key (1-4) would
-remain a valid publisher of future manifests for every deployed bootstrap.
-The policy going forward:
+A key embedded in a deployed bootstrap stays trusted until that file is
+replaced, so a compromised historical private key could still publish
+manifests that old bootstraps accept. Keys are therefore retired:
 
 1. **Attribution**: every manifest records `signing_key_fingerprint`
    (SHA-256 of the signing key's public half) since the 2026-12-13

@@ -146,7 +146,7 @@ patch_updatersh() {  # $1 src -> stdout (root-check off + redirects for tests)
 patch_bootstrapsh() {  # $1 src -> stdout (root-check off + TEST keyring swap)
   sed -e 's|^if \[\[ \$EUID -ne 0 \]\]; then|if false; then|' "$1" \
   | TESTKEY_PUB="$(cat "$TESTKEY_DIR/test-release.pub.pem")" awk '
-      /^_TRUSTED_KEY_1="/ { printf "_TRUSTED_KEY_1=\"%s\"\n", ENVIRON["TESTKEY_PUB"]; skip=1; next }
+      /^_TRUSTED_KEY_4="/ { printf "_TRUSTED_KEY_4=\"%s\"\n", ENVIRON["TESTKEY_PUB"]; skip=1; next }
       skip==1 && /"$/ { skip=0; next }
       skip==1 { next }
       { print }
@@ -158,7 +158,7 @@ patch_bootstrapsh() {  # $1 src -> stdout (root-check off + TEST keyring swap)
 patch_unifiedsh() {  # $1 src -> stdout
   patch_installsh "$1" \
   | TESTKEY_PUB="$(cat "$TESTKEY_DIR/test-release.pub.pem")" awk '
-      /^_TRUSTED_KEY_1="/ { printf "_TRUSTED_KEY_1=\"%s\"\n", ENVIRON["TESTKEY_PUB"]; skip=1; next }
+      /^_TRUSTED_KEY_4="/ { printf "_TRUSTED_KEY_4=\"%s\"\n", ENVIRON["TESTKEY_PUB"]; skip=1; next }
       skip==1 && /"$/ { skip=0; next }
       skip==1 { next }
       { print }

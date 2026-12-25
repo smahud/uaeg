@@ -53,9 +53,10 @@ jobs:
           test -f upgrade.sh  || { echo "::error::upgrade.sh missing at tag $GITHUB_REF_NAME"; exit 1; }
           test -f updater.sh  || { echo "::error::updater.sh missing at tag $GITHUB_REF_NAME"; exit 1; }
           # verify_release.py accepts ANY committed release key, so assert
-          # the FULL keyring is present (P3 audit 2026-12-13: the old check
-          # only required keys 1 and 2 while keys 3-5 are equally trusted).
-          for k in 1 2 3 4 5 6 7 8; do
+          # the FULL active keyring is present. Retiring or revoking a key
+          # means removing it here, in release/keys/ and in both embedded
+          # keyrings (tests/test_unit_release_keyring.py keeps them equal).
+          for k in 4 5 6 7 8; do
             test -f "release/keys/uaeg-release-${k}.pub.pem" \
               || { echo "::error::release public key ${k} missing"; exit 1; }
           done

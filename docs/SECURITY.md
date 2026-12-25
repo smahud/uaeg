@@ -207,8 +207,8 @@ operator-visible — policy in [BOOTSTRAP.md](./BOOTSTRAP.md).
 
 **Key rotation at v0.3.4:** releases up to and including v0.3.3 were signed
 with `uaeg-release-1`; from v0.3.4 on, manifests are signed with
-`uaeg-release-2`. The v0.3.4 bootstrap's keyring trusts BOTH keys, so
-historical releases still verify for version pins; holders of a v0.3.3-era
+`uaeg-release-2`. (Keys 1-3 have since been retired and are no longer
+trusted, see [BOOTSTRAP.md](./BOOTSTRAP.md).) Holders of a v0.3.3-era
 bootstrap must re-download `upgrade.sh` ONCE (the documented exceptional
 recovery in [BOOTSTRAP.md](./BOOTSTRAP.md)) before they can upgrade to
 v0.3.4+. Fail-closed either way: an unverifiable manifest is never executed.

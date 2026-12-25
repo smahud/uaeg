@@ -11,8 +11,8 @@ Checks:
   1. release/manifests/v<version>/uaeg-manifest.json matches the version in
      pyproject.toml (or install.sh's pin).
   2. The manifest's Ed25519 signature verifies against ANY committed public
-     key in release/keys/ (key rotation: releases <= v0.3.3 are signed by
-     uaeg-release-1, later releases by uaeg-release-2).
+     key in release/keys/ (the ACTIVE keyring; retired keys verify
+     only with the tree of their own release).
   3. Every asset listed in the manifest (install.sh, upgrade.sh, updater.sh)
      exists in the tree and matches the recorded sha256 + size.
   4. The manifest's updater interface is within the bootstrap's supported
