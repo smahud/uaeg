@@ -44,8 +44,11 @@ Base: `main` @ `5a556e0` (v1.1.6). No features added. Released as v1.1.7. Regres
 - `docs/OS_SUPPORT.md`: Ubuntu 22.04 and RHEL 8 are no longer listed as fully supported.
   They could not install/verify releases; based on upstream versions, not tested here.
 
+- Release key rotated to `uaeg-release-8`: every existing host must download `upgrade.sh`
+  once more before it can upgrade (`docs/BOOTSTRAP.md`).
+
 ## Open — owner decision
 
 - Key policy: `BOOTSTRAP.md` retires old release keys, but keys 1–3 are still trusted and
-  `release.yml` requires all seven public keys, so a compromised key cannot be removed.
+  `release.yml` requires all eight public keys, so a compromised key cannot be removed.
 - Not verified on real systemd, OpenRC, Alpine or RHEL hosts.

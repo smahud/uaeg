@@ -156,7 +156,8 @@ Rotation is an **exceptional, operator-visible event**, never silent:
 Current keys: `uaeg-release-1` (historical: releases <= v0.3.3),
 `uaeg-release-2` (v0.3.4 - v0.3.5), `uaeg-release-3` (v0.4.0),
 `uaeg-release-4` (v0.4.1), `uaeg-release-5` (v1.0.0 - v1.1.3),
-`uaeg-release-6` (v1.1.4) and `uaeg-release-7` (v1.1.5+).
+`uaeg-release-6` (v1.1.4), `uaeg-release-7` (v1.1.5 - v1.1.6) and
+`uaeg-release-8` (v1.1.7+).
 Fingerprints (sha256 of the PEM, first 16 hex): see
 `bash upgrade.sh --bootstrap-info`.
 
@@ -206,9 +207,21 @@ all configuration-touching Python steps run with a sanitized interpreter
 (`env -u PYTHONPATH … -P`) whose loaded `uaeg` origin is asserted. See
 docs/TROUBLESHOOTING.md and report/ROOT_CAUSE_ANALYSIS.md.
 
+**Rotation 7 -> 8 at v1.1.7** (bootstrap keyring v8): same operational
+shape as every prior rotation — the `uaeg-release-7` private key was not
+available for signing, so v1.1.7+ is signed with `uaeg-release-8`
+(rotation authorized by the operator on 2026-12-25). The keyrings in
+`install.sh` and `upgrade.sh` trust ALL EIGHT keys (historical releases
+keep verifying for pins/downgrades). Consequences per operator state:
+
+- **Bootstrap downloaded during v1.1.5 - v1.1.6 (keyring = keys 1-7)** —
+  will refuse v1.1.7+ manifests with the explicit rotation message; perform
+  the ONE-TIME refresh above.
+- **Fresh downloads (v1.1.7+)** — trust all eight keys; no action needed.
+
 **Rotation 6 -> 7 at v1.1.5** (bootstrap keyring v7): same operational
 shape as every prior rotation — the publisher's `uaeg-release-6` private
-key is no longer available, so v1.1.5+ is signed with `uaeg-release-7`
+key is no longer available, so v1.1.5+ was signed with `uaeg-release-7`
 (rotation authorized by the operator on 2026-12-18). The keyrings in
 `install.sh` and `upgrade.sh` trust ALL SEVEN keys (historical releases
 keep verifying for pins/downgrades). Consequences per operator state:
