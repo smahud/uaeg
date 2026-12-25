@@ -49,6 +49,5 @@ Base: `main` @ `5a556e0` (v1.1.6). No features added. Released as v1.1.7. Regres
 
 ## Open — owner decision
 
-- Key policy: `BOOTSTRAP.md` retires old release keys, but keys 1–3 are still trusted and
-  `release.yml` requires all eight public keys, so a compromised key cannot be removed.
+- Key policy: resolved after v1.1.7 - keys 1-3 are retired (`docs/BOOTSTRAP.md`).
 - Not verified on real systemd, OpenRC, Alpine or RHEL hosts.

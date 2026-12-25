@@ -175,15 +175,6 @@ SYSTEM_UAEG_BIN="${UAEG_SYSTEM_UAEG_BIN:-/usr/local/bin/uaeg}"
 # Adding a key here is an exceptional, operator-visible bootstrap refresh -
 # never silent.
 # --- TRUSTED KEYRING BEGIN (tests substitute the key between these markers) ---
-_TRUSTED_KEY_1="-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAGnV8BEK2kZMk8JER3qe+Azc2Qidn2+c1tn4LSsCB5r4=
------END PUBLIC KEY-----"
-_TRUSTED_KEY_2="-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAS6XMyzmiARYxhkDoBsMZdNE1SXNtyGCNJV6R+Uvznq4=
------END PUBLIC KEY-----"
-_TRUSTED_KEY_3="-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEABBIDBLITvWPB+YC0iDMYvVi3r/0gqdbaAGhy8CLuC/Q=
------END PUBLIC KEY-----"
 _TRUSTED_KEY_4="-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA2Ei9ZnJs97L3KzRQwjdASwGbp/ooWSr9retQyZj7qcU=
 -----END PUBLIC KEY-----"
@@ -1085,9 +1076,6 @@ run_bootstrap_mode() {  # $1 = upgrade | check | dry-run | rollback
     trap 'bootstrap_cleanup; exit 141' PIPE
     trap 'bootstrap_cleanup; exit 143' TERM
     mkdir -p "$BOOTSTRAP_WORK/trusted"
-    printf '%s\n' "$_TRUSTED_KEY_1" > "$BOOTSTRAP_WORK/trusted/1.pub"
-    printf '%s\n' "$_TRUSTED_KEY_2" > "$BOOTSTRAP_WORK/trusted/2.pub"
-    printf '%s\n' "$_TRUSTED_KEY_3" > "$BOOTSTRAP_WORK/trusted/3.pub"
     printf '%s\n' "$_TRUSTED_KEY_4" > "$BOOTSTRAP_WORK/trusted/4.pub"
     printf '%s\n' "$_TRUSTED_KEY_5" > "$BOOTSTRAP_WORK/trusted/5.pub"
     printf '%s\n' "$_TRUSTED_KEY_6" > "$BOOTSTRAP_WORK/trusted/6.pub"
@@ -1345,9 +1333,6 @@ Recovery:
   # with a confusing message; make the trusted dir explicit here).
   STANDALONE_TRUSTED="$TMP_SRC/trusted"
   mkdir -p "$STANDALONE_TRUSTED"
-  printf '%s\n' "$_TRUSTED_KEY_1" > "$STANDALONE_TRUSTED/1.pub"
-  printf '%s\n' "$_TRUSTED_KEY_2" > "$STANDALONE_TRUSTED/2.pub"
-  printf '%s\n' "$_TRUSTED_KEY_3" > "$STANDALONE_TRUSTED/3.pub"
   printf '%s\n' "$_TRUSTED_KEY_4" > "$STANDALONE_TRUSTED/4.pub"
   printf '%s\n' "$_TRUSTED_KEY_5" > "$STANDALONE_TRUSTED/5.pub"
   printf '%s\n' "$_TRUSTED_KEY_6" > "$STANDALONE_TRUSTED/6.pub"
