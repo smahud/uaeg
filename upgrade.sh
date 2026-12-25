@@ -61,6 +61,9 @@ ORIGINAL_ARGS=("$@")
 # private key is no longer available to the publisher either). The keyring
 # still trusts ALL THREE keys so manifests of historical releases keep
 # verifying for --version pins/downgrades.
+# v8: rotated to the uaeg-release-8 signing key at v1.1.7 (the uaeg-release-7
+#     private key was not available for signing - same situation as every
+#     prior rotation; operator-authorized 2026-12-25, docs/BOOTSTRAP.md).
 # v7: rotated to the uaeg-release-7 signing key at v1.1.5 (the uaeg-release-6
 #     private key is no longer available to the publisher - same situation as
 #     every prior rotation; operator-authorized 2026-12-18, docs/BOOTSTRAP.md).
@@ -73,9 +76,9 @@ ORIGINAL_ARGS=("$@")
 # The keyring still trusts ALL FIVE keys so manifests of historical
 # releases keep verifying for --version pins/downgrades.
 # ----------------------------------------------------------------------
-BOOTSTRAP_VERSION="5"
+BOOTSTRAP_VERSION="8"
 BOOTSTRAP_INTERFACE="1"        # max updater interface this bootstrap speaks
-BOOTSTRAP_KEY_IDS="uaeg-release-1,uaeg-release-2,uaeg-release-3,uaeg-release-4,uaeg-release-5,uaeg-release-6,uaeg-release-7"
+BOOTSTRAP_KEY_IDS="uaeg-release-1,uaeg-release-2,uaeg-release-3,uaeg-release-4,uaeg-release-5,uaeg-release-6,uaeg-release-7,uaeg-release-8"
 
 # ----------------------------------------------------------------------
 # Release channel (env overrides exist for mirrors and the contract test
@@ -112,6 +115,9 @@ MCowBQYDK2VwAyEANSw5R9iTjWi3QMm8aiYSkRQIjewZFtJeF9mzmpZJld4=
 -----END PUBLIC KEY-----"
 _TRUSTED_KEY_7="-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA8S9Tlm/RRHNDdiE6KaaPuUKayAcZmPx5xyU9/w196xI=
+-----END PUBLIC KEY-----"
+_TRUSTED_KEY_8="-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAxTjB+PiqUOqiC511YEobIpZsRTyXvkaKwkAdC6mnh5g=
 -----END PUBLIC KEY-----"
 # ---- TRUSTED KEYRING END ----
 
@@ -234,7 +240,7 @@ if [[ "$BOOT_MODE" == "info" ]]; then
 UAEG upgrade bootstrap
   bootstrap version : $BOOTSTRAP_VERSION
   updater interface : v$BOOTSTRAP_INTERFACE (max supported)
-  trusted keys      : $BOOTSTRAP_KEY_IDS (fingerprints $(_fp "$_TRUSTED_KEY_1"), $(_fp "$_TRUSTED_KEY_2"), $(_fp "$_TRUSTED_KEY_3"), $(_fp "$_TRUSTED_KEY_4"), $(_fp "$_TRUSTED_KEY_5"), $(_fp "$_TRUSTED_KEY_6"), $(_fp "$_TRUSTED_KEY_7"))
+  trusted keys      : $BOOTSTRAP_KEY_IDS (fingerprints $(_fp "$_TRUSTED_KEY_1"), $(_fp "$_TRUSTED_KEY_2"), $(_fp "$_TRUSTED_KEY_3"), $(_fp "$_TRUSTED_KEY_4"), $(_fp "$_TRUSTED_KEY_5"), $(_fp "$_TRUSTED_KEY_6"), $(_fp "$_TRUSTED_KEY_7"), $(_fp "$_TRUSTED_KEY_8"))
   release channel   : $RELEASE_API_BASE
   this file         : $BOOTSTRAP_FILE (sha256 ${BOOTSTRAP_SHA_BEFORE:0:16}…)
   contract          : docs/UPGRADE_CONTRACT.md (v3), docs/BOOTSTRAP.md
@@ -273,6 +279,7 @@ printf '%s\n' "$_TRUSTED_KEY_4" > "$KEY_DIR/4.pub"
 printf '%s\n' "$_TRUSTED_KEY_5" > "$KEY_DIR/5.pub"
 printf '%s\n' "$_TRUSTED_KEY_6" > "$KEY_DIR/6.pub"
 printf '%s\n' "$_TRUSTED_KEY_7" > "$KEY_DIR/7.pub"
+printf '%s\n' "$_TRUSTED_KEY_8" > "$KEY_DIR/8.pub"
 
 verify_manifest_signature() {  # $1=manifest $2=signature ; 0 = trusted
   local k

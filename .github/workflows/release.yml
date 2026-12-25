@@ -55,7 +55,7 @@ jobs:
           # verify_release.py accepts ANY committed release key, so assert
           # the FULL keyring is present (P3 audit 2026-12-13: the old check
           # only required keys 1 and 2 while keys 3-5 are equally trusted).
-          for k in 1 2 3 4 5 6 7; do
+          for k in 1 2 3 4 5 6 7 8; do
             test -f "release/keys/uaeg-release-${k}.pub.pem" \
               || { echo "::error::release public key ${k} missing"; exit 1; }
           done
@@ -213,7 +213,7 @@ jobs:
           - \`install.sh\` + \`.sha256\` — verified one-line installer (docs/INSTALL.md, Option B). Pins $GITHUB_REF_NAME.
           - \`upgrade.sh\` + \`.sha256\` — the PERMANENT upgrade bootstrap: download ONCE, reuse for every future release (\`sudo bash upgrade.sh\`; docs/UPGRADE_CONTRACT.md, contract v3).
           - \`uaeg-updater-${VERSION}.sh\` + \`.sha256\` — the versioned safe-upgrade updater (fetched and verified automatically by the bootstrap).
-          - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-7 since v1.1.5, uaeg-release-6 v1.1.4, uaeg-release-5 v1.0.0 - v1.1.3, uaeg-release-4 v0.4.1 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed). Since v1.1.0 the manifest also pins the exact source commit (git_sha) and the source archive hash; since v1.1.4 the release shape is two commits (code commit X, manifest-artifacts child Y) by design.
+          - \`uaeg-manifest.json\` + \`.sig\` — Ed25519-signed release manifest (key uaeg-release-8 since v1.1.7, uaeg-release-7 v1.1.5 - v1.1.6, uaeg-release-6 v1.1.4, uaeg-release-5 v1.0.0 - v1.1.3, uaeg-release-4 v0.4.1 — keyring rotations are operator-visible events, see docs/BOOTSTRAP.md; verified by every bootstrap before anything is executed). Since v1.1.0 the manifest also pins the exact source commit (git_sha) and the source archive hash; since v1.1.4 the release shape is two commits (code commit X, manifest-artifacts child Y) by design.
           - \`uaeg-${VERSION}.tar.gz\` + \`.sha256\` — the DETERMINISTIC source archive (git archive); fresh installs fetch and verify THIS archive against the signed manifest instead of the auto-generated GitHub archive.
           - \`uaeg-sbom.cdx.json\` + \`.sha256\` — COMPLETE CycloneDX 1.5 software bill of materials: full runtime closure (transitive dependencies with resolved versions, licenses, content hashes, dependency graph). Its SHA-256 is pinned inside the signed manifest.
 

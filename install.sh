@@ -105,7 +105,7 @@ APP_BACKUP=""
 CONFIG_BACKUP=""
 # Release this installer belongs to (used for standalone bootstrap, FR-002).
 # Override the source version at runtime with: --version X.Y.Z or UAEG_VERSION=X.Y.Z
-UAEG_RELEASE_VERSION="1.1.6"
+UAEG_RELEASE_VERSION="1.1.7"
 FETCH_VERSION=""
 
 # ----------------------------------------------------------------------
@@ -195,6 +195,9 @@ MCowBQYDK2VwAyEANSw5R9iTjWi3QMm8aiYSkRQIjewZFtJeF9mzmpZJld4=
 -----END PUBLIC KEY-----"
 _TRUSTED_KEY_7="-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA8S9Tlm/RRHNDdiE6KaaPuUKayAcZmPx5xyU9/w196xI=
+-----END PUBLIC KEY-----"
+_TRUSTED_KEY_8="-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAxTjB+PiqUOqiC511YEobIpZsRTyXvkaKwkAdC6mnh5g=
 -----END PUBLIC KEY-----"
 # ---- TRUSTED KEYRING END ----
 
@@ -1089,6 +1092,7 @@ run_bootstrap_mode() {  # $1 = upgrade | check | dry-run | rollback
     printf '%s\n' "$_TRUSTED_KEY_5" > "$BOOTSTRAP_WORK/trusted/5.pub"
     printf '%s\n' "$_TRUSTED_KEY_6" > "$BOOTSTRAP_WORK/trusted/6.pub"
     printf '%s\n' "$_TRUSTED_KEY_7" > "$BOOTSTRAP_WORK/trusted/7.pub"
+    printf '%s\n' "$_TRUSTED_KEY_8" > "$BOOTSTRAP_WORK/trusted/8.pub"
     fetch_verified_updater "$target_tag" "$target_version"
     updater_path="$UPDATER_PATH"
     manifest_path="$MANIFEST_PATH"
@@ -1348,6 +1352,7 @@ Recovery:
   printf '%s\n' "$_TRUSTED_KEY_5" > "$STANDALONE_TRUSTED/5.pub"
   printf '%s\n' "$_TRUSTED_KEY_6" > "$STANDALONE_TRUSTED/6.pub"
   printf '%s\n' "$_TRUSTED_KEY_7" > "$STANDALONE_TRUSTED/7.pub"
+  printf '%s\n' "$_TRUSTED_KEY_8" > "$STANDALONE_TRUSTED/8.pub"
   say "fetching the signed release manifest for $rel_tag"
   if curl -fsSL --max-time 120 -o "$manifest_json" \
        "$RELEASE_DOWNLOAD_BASE/$rel_tag/uaeg-manifest.json" \
