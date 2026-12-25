@@ -91,6 +91,9 @@ TLS_SRC_SELFSIGNED=0    # --self-signed
 DATA_DIR="/var/lib/uaeg"
 CONFIG_DIR="/etc/uaeg"
 INSTALL_DIR="/opt/uaeg"
+DATA_DIR_GIVEN=0
+CONFIG_DIR_GIVEN=0
+INSTALL_DIR_GIVEN=0
 SERVICE_NAME="uaeg"
 NO_SERVICE=0
 ASSUME_YES=0
@@ -139,7 +142,9 @@ ORIGINAL_ARGS=("$@")
 # trap for an untrapped SIGTERM. Without these traps a `systemctl stop`-
 # triggered TERM (or an SSH hangup) mid-deploy would kill the installer
 # WITHOUT the rollback that the EXIT trap provides.
+trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
 # Standalone-install source staging (audit 2026-12-12, S25): the fetched
@@ -417,9 +422,9 @@ while [[ $# -gt 0 ]]; do
     --cert)             need_value "$1" "$#" "${2:-}"; CERT_FILE="$2"; TLS_MODE="manual"; TLS_MODE_GIVEN=1; TLS_SRC_MANUAL=1; CONFIG_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
     --key)              need_value "$1" "$#" "${2:-}"; KEY_FILE="$2"; TLS_MODE="manual"; TLS_MODE_GIVEN=1; TLS_SRC_MANUAL=1; CONFIG_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
     --self-signed)      TLS_MODE="self-signed"; TLS_MODE_GIVEN=1; TLS_SRC_SELFSIGNED=1; CONFIG_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift ;;
-    --data-dir)         need_value "$1" "$#" "${2:-}"; DATA_DIR="$2"; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
-    --config-dir)       need_value "$1" "$#" "${2:-}"; CONFIG_DIR="$2"; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
-    --install-dir)      need_value "$1" "$#" "${2:-}"; INSTALL_DIR="$2"; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
+    --data-dir)         need_value "$1" "$#" "${2:-}"; DATA_DIR="$2"; DATA_DIR_GIVEN=1; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
+    --config-dir)       need_value "$1" "$#" "${2:-}"; CONFIG_DIR="$2"; CONFIG_DIR_GIVEN=1; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
+    --install-dir)      need_value "$1" "$#" "${2:-}"; INSTALL_DIR="$2"; INSTALL_DIR_GIVEN=1; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift 2 ;;
     --no-service)       NO_SERVICE=1; TARGETING_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift ;;
     --open-firewall)    OPEN_FIREWALL=1; CONFIG_FLAGS_GIVEN=1; BARE_INVOCATION=0; shift ;;
     --yes|-y)           ASSUME_YES=1; shift ;;
@@ -705,6 +710,25 @@ if [[ -f "$DISPATCH_INSTALL_DIR/.uaeg-installed" ]] \
   IS_INSTALLED=1
 fi
 
+# Directories the operator did not name come from the EXISTING service
+# definition, never from the defaults: `--repair` or `--port N` on a host with
+# a custom data dir otherwise re-pointed the service to an empty database.
+# (The updater always passes all three explicitly.)
+_unit_cfg="" ; _unit_data=""
+if [[ -f "$DISPATCH_UNIT_FILE" ]]; then
+  _unit_cfg="$(sed -n 's/^Environment=UAEG_CONFIG=//p' "$DISPATCH_UNIT_FILE" | head -1)"
+  _unit_data="$(sed -n 's/^Environment=UAEG_DATA_DIR=//p' "$DISPATCH_UNIT_FILE" | head -1)"
+elif [[ -f "${UAEG_OPENRC_INIT_DIR:-/etc/init.d}/${SERVICE_NAME}" ]]; then
+  _orc="${UAEG_OPENRC_INIT_DIR:-/etc/init.d}/${SERVICE_NAME}"
+  _unit_cfg="$(sed -n 's/.*--env UAEG_CONFIG=\([^ "]*\).*/\1/p' "$_orc" | head -1)"
+  _unit_data="$(sed -n 's/.*--env UAEG_DATA_DIR=\([^ "]*\).*/\1/p' "$_orc" | head -1)"
+fi
+if [[ $IS_INSTALLED -eq 1 ]] \
+   && [[ $INSTALL_DIR_GIVEN -eq 0 || "$INSTALL_DIR" -ef "$DISPATCH_INSTALL_DIR" ]]; then
+  if [[ $DATA_DIR_GIVEN -eq 0 && -n "$_unit_data" ]]; then DATA_DIR="$_unit_data"; fi
+  if [[ $CONFIG_DIR_GIVEN -eq 0 && -n "$_unit_cfg" ]]; then CONFIG_DIR="$(dirname "$_unit_cfg")"; fi
+fi
+
 # ----------------------------------------------------------------------
 # Service management (init-system abstraction, v1.1.0)
 #
@@ -735,9 +759,11 @@ svc_active() {          # 0 = the UAEG service is running
     *) return 1 ;;
   esac
 }
-svc_start()   { case "$INIT_SYSTEM" in systemd) systemctl start "$SERVICE_NAME";; openrc) rc-service "$SERVICE_NAME" start;; esac; }
+# The rollback ignores HUP/INT/TERM/PIPE, and ignored signals survive exec: a
+# daemon started by OpenRC from there would never react to them again.
+svc_start()   { case "$INIT_SYSTEM" in systemd) systemctl start "$SERVICE_NAME";; openrc) ( trap - HUP INT TERM PIPE; rc-service "$SERVICE_NAME" start );; esac; }
 svc_stop()    { case "$INIT_SYSTEM" in systemd) systemctl stop "$SERVICE_NAME";; openrc)  rc-service "$SERVICE_NAME" stop;;  esac; }
-svc_restart() { case "$INIT_SYSTEM" in systemd) systemctl restart "$SERVICE_NAME";; openrc) rc-service "$SERVICE_NAME" restart;; esac; }
+svc_restart() { case "$INIT_SYSTEM" in systemd) systemctl restart "$SERVICE_NAME";; openrc) ( trap - HUP INT TERM PIPE; rc-service "$SERVICE_NAME" restart );; esac; }
 svc_enable()  {
   case "$INIT_SYSTEM" in
     systemd) systemctl enable "$SERVICE_NAME" >/dev/null ;;
@@ -1022,7 +1048,11 @@ run_bootstrap_mode() {  # $1 = upgrade | check | dry-run | rollback
   [[ -n "$FETCH_VERSION" ]] && forward_args+=(--version "$FETCH_VERSION")
   [[ $ASSUME_YES -eq 1 ]] && forward_args+=(--yes)
   [[ -n "${ROLLBACK_ID:-}" ]] && forward_args+=(--backup "$ROLLBACK_ID")
-  [[ $TARGETING_FLAGS_GIVEN -eq 1 ]] && forward_args+=(--install-dir "$INSTALL_DIR" --data-dir "$DATA_DIR" --config-dir "$CONFIG_DIR")
+  # Only what the operator named: forwarding a default would override the
+  # updater's own detection of a custom layout.
+  [[ $INSTALL_DIR_GIVEN -eq 1 ]] && forward_args+=(--install-dir "$INSTALL_DIR")
+  [[ $DATA_DIR_GIVEN -eq 1 ]] && forward_args+=(--data-dir "$DATA_DIR")
+  [[ $CONFIG_DIR_GIVEN -eq 1 ]] && forward_args+=(--config-dir "$CONFIG_DIR")
   [[ $NO_SERVICE -eq 1 ]] && forward_args+=(--no-service)
 
   if [[ "$bmode" == "rollback" && -f "$cached_updater" ]]; then
@@ -1047,7 +1077,9 @@ run_bootstrap_mode() {  # $1 = upgrade | check | dry-run | rollback
     # resume the script with the workspace already deleted. INT/TERM must
     # exit so the EXIT trap (bootstrap_cleanup) actually runs.
     trap bootstrap_cleanup EXIT
+    trap 'bootstrap_cleanup; exit 129' HUP
     trap 'bootstrap_cleanup; exit 130' INT
+    trap 'bootstrap_cleanup; exit 141' PIPE
     trap 'bootstrap_cleanup; exit 143' TERM
     mkdir -p "$BOOTSTRAP_WORK/trusted"
     printf '%s\n' "$_TRUSTED_KEY_1" > "$BOOTSTRAP_WORK/trusted/1.pub"
@@ -1202,7 +1234,8 @@ fi
 # stayed untouched on disk. Refuse with the exact re-run guidance instead.
 # (The verified-upgrade path is unaffected: the updater always forwards the
 # detected --install-dir/--data-dir/--config-dir coordinates.)
-if [[ $FORCE_INPLACE -eq 1 && $IS_INSTALLED -eq 1 && "$DISPATCH_INSTALL_DIR" != "$INSTALL_DIR" ]]; then
+if [[ $IS_INSTALLED -eq 1 && ( $FORCE_INPLACE -eq 1 || $INSTALL_DIR_GIVEN -eq 0 ) \
+      && ! "$DISPATCH_INSTALL_DIR" -ef "$INSTALL_DIR" ]]; then
   die "refusing this in-place run: an installation already exists at
   $DISPATCH_INSTALL_DIR
 (detected from the service unit / system uaeg symlink), but this run
@@ -1217,6 +1250,9 @@ the custom layout automatically):
   sudo bash install.sh
 NOTHING was changed."
 fi
+
+# Resolve a symlinked install dir: `cp -a <link>` would back up the link only.
+if [[ -L "$INSTALL_DIR" ]]; then INSTALL_DIR="$(readlink -f "$INSTALL_DIR")"; fi
 
 say "UAEG installer starting"
 
@@ -1246,6 +1282,9 @@ if [[ ! -f "$SCRIPT_DIR/pyproject.toml" ]]; then
   # Standalone bootstrap (FR-002): this script was downloaded on its own
   # (checksum-verified by the operator); fetch the matching release source.
   VERSION="${FETCH_VERSION:-${UAEG_VERSION:-$UAEG_RELEASE_VERSION}}"
+  # `--version v1.2.3` must mean 1.2.3: the raw value never matched the
+  # manifest, which silently skipped the signed source archive below.
+  VERSION="${VERSION#v}"
   # v0.4.1: a standalone --repair must never fetch its own (possibly older)
   # pinned release over a NEWER installed application (incident 2026-11-08
   # variant: old downloaded installer + newer installation). Check the pin
@@ -1368,7 +1407,7 @@ from pathlib import Path
 m = json.load(open(sys.argv[1], encoding="utf-8"))
 src_dir, version = Path(sys.argv[2]), sys.argv[3]
 if str(m.get("version", "")) != version:
-    raise SystemExit(0)  # manifest for a different release: nothing to compare
+    sys.exit(f"the signed manifest is for v{m.get('version')}, not v{version}")
 problems = []
 for name in ("install.sh", "upgrade.sh"):
     pinned = (m.get("assets") or {}).get(name) or {}
@@ -1607,12 +1646,10 @@ pkg_install() {  # packages...
 
 # select_python3: pick a >= 3.11 interpreter. RHEL 8/9 ship python3 = 3.6/
 # 3.9 by default but offer python3.11 / python3.12 / python3.13 AppStreams;
-# Debian 12+/Ubuntu 22.04+/Alpine 3.19+ default python3 already qualifies.
+# Debian 12+/Ubuntu 24.04+/Alpine 3.19+ default python3 already qualifies
+# (Ubuntu 22.04 ships 3.10: a separately installed python3.11+ is picked up).
 select_python3() {
-  local candidates=(python3)
-  case "$OS_FAMILY" in
-    rhel|alpine) candidates+=(python3.13 python3.12 python3.11) ;;
-  esac
+  local candidates=(python3 python3.13 python3.12 python3.11)
   local c
   for c in "${candidates[@]}"; do
     command -v "$c" >/dev/null 2>&1 || continue
@@ -1744,6 +1781,12 @@ CONFIG_FILE="$CONFIG_DIR/config.json"
 # a stopped service, a half-replaced application or a reset configuration.
 rollback() {
   local status=$?
+  # See updater.sh on_exit: a dropped SSH session (HUP, dead output) must not
+  # cut the rollback short.
+  trap '' HUP INT TERM PIPE
+  if [[ $status -ne 0 ]] && ! { { echo; } 2>/dev/null && echo >&2; }; then
+    exec >>/var/log/uaeg-install-rollback.log 2>&1 || exec >/dev/null 2>&1 || true
+  fi
   cleanup_tmp_src
   # N-10 (final audit 2026-12-13): the deploy step's staged source and
   # file-list temp dirs are removed on EVERY exit path (previously only
@@ -1805,6 +1848,11 @@ rollback() {
     warn "fresh installation FAILED - there is no previous installation to roll back to"
     warn "the partially installed tree remains at $INSTALL_DIR; fix the cause and re-run, or remove it:"
     warn "  rm -rf '$INSTALL_DIR'"
+    # Nothing configured yet: drop the "installed" markers so that the advised
+    # re-run is a fresh install again instead of an upgrade doomed to fail.
+    if [[ ! -f "$CONFIG_DIR/config.json" ]]; then
+      rm -f "$INSTALL_DIR/.uaeg-installed" "$INSTALL_DIR/.venv/bin/uaeg"
+    fi
   fi
   exit $status
 }
@@ -1862,7 +1910,12 @@ chmod 0700 "$LIST_DIR"
 PRUNE_EXCLUDES=()
 _prune_exclude() {  # $1 = an absolute path to exclude (relative to INSTALL_DIR)
   local rel=""
-  rel="$(realpath --relative-to="$INSTALL_DIR" "$1" 2>/dev/null || true)" || return 0
+  # python3, not `realpath --relative-to`: BusyBox (Alpine) lacks the option,
+  # and the resulting empty path silently disabled this protection.
+  rel="$(python3 -c 'import os, sys
+print(os.path.relpath(os.path.realpath(sys.argv[2]), os.path.realpath(sys.argv[1])))' \
+    "$INSTALL_DIR" "$1")" && [[ -n "$rel" ]] \
+    || die "cannot determine whether '$1' lies inside $INSTALL_DIR - refusing to prune stale files"
   case "$rel" in
     # N-16 (final audit 2026-12-13): a data/config dir EQUAL to the install
     # dir is a degenerate layout. rel="." previously produced an EMPTY
@@ -1987,7 +2040,8 @@ resolve_dashboard_bind() {
                esac
              done)
       [[ -z "$ip" ]] && ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
-      [[ -z "$ip" ]] && ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+      # `|| true`: BusyBox hostname has no -I; pipefail would exit silently.
+      [[ -z "$ip" ]] && ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
       [[ -n "$ip" ]] || die "could not detect a LAN address; use --dashboard-bind <ip> or loopback"
       if ! "$VENV_DIR/bin/python" -c "import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).is_private else 1)" "$ip" >/dev/null 2>&1; then
         warn "no private (RFC1918) address was found on this host."
@@ -2075,7 +2129,7 @@ PY
     #   4. 'localhost' with a LOUD warning (clients cannot verify the cert)
     PUBLIC_HOST=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
     if [[ -z "$PUBLIC_HOST" ]] && command -v hostname >/dev/null 2>&1; then
-      PUBLIC_HOST=$(hostname -I 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i !~ /^127\./) {print $i; exit}}')
+      PUBLIC_HOST=$(hostname -I 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i !~ /^127\./) {print $i; exit}}' || true)
     fi
     if [[ -z "$PUBLIC_HOST" ]]; then
       PUBLIC_HOST=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' || true)

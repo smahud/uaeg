@@ -281,8 +281,9 @@ def certificate_covers_host(summary: dict[str, Any], host: str) -> bool:
     """True when one of the certificate's SAN entries matches ``host``.
 
     IP SANs match IP literals of the same value (v4 and v6, normalized);
-    DNS SANs match hostname strings case-insensitively. The Common Name is
-    deliberately NOT consulted - modern clients ignore it.
+    DNS SANs match hostname strings case-insensitively, including RFC 6125
+    wildcards (``*.example.com`` covers exactly one left-most label). The
+    Common Name is deliberately NOT consulted - modern clients ignore it.
     """
     san = summary.get("san") or []
     want_ip: Any = None
@@ -302,8 +303,15 @@ def certificate_covers_host(summary: dict[str, Any], host: str) -> bool:
                 except ValueError:
                     continue
         else:
-            if entry_type == "dns" and value.lower() == host.lower():
+            if entry_type != "dns":
+                continue
+            pattern, name = value.lower(), host.lower()
+            if pattern == name:
                 return True
+            if pattern.startswith("*."):
+                label, _, parent = name.partition(".")
+                if label and "." in parent and parent == pattern[2:]:
+                    return True
     return False
 
 

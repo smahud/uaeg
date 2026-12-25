@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import ssl
@@ -104,17 +105,18 @@ def run_retention_pass(runtime: Runtime) -> dict[str, int]:
     # serving the OLD certificate until a restart.
     try:
         cert = getattr(runtime, "active_cert_path", None)
-        if cert is not None and runtime.config.tls.mode in ("manual", "certbot"):
+        # Self-signed pairs only rotate at STARTUP, so a long uptime can
+        # outlive them just the same: every mode is checked.
+        if cert is not None:
             expiry = expiry_warning_if_due(str(cert))
             if expiry:
                 log.warning("TLS certificate expiring soon: %s (reload/restart "
-                            "the service to serve the renewed certificate)", expiry)
+                            "the service to serve the renewed certificate; a "
+                            "self-signed pair is renewed by that restart)", expiry)
     except Exception:  # noqa: BLE001
         log.exception("TLS expiry check failed (non-fatal)")
     try:
-        import shutil as _shutil
-
-        free = _shutil.disk_usage(paths.data_dir()).free
+        free = shutil.disk_usage(paths.data_dir()).free
         if free < 256 * 1024 * 1024:
             log.warning(
                 "LOW DISK: only %.0f MiB free under %s - free space to "
@@ -294,10 +296,9 @@ def _check_dashboard_public_guard(config: Config) -> None:
     explicit, documented opt-out (dashboard.allow_lan_no_password=true).
     """
     from . import dashauth
-    from .config import WILDCARD_BINDS
-    from .tlsutil import is_loopback_bind
+    from .config import is_wildcard_bind
 
-    if config.dashboard.bind in WILDCARD_BINDS:
+    if is_wildcard_bind(config.dashboard.bind):
         if not dashauth.password_is_configured():
             raise ConfigError(
                 "the dashboard is configured to bind all interfaces (public), but "
@@ -456,6 +457,8 @@ async def _amain(config: Config) -> int:
     # Reconcile persisted state with a possibly-restarted server.
     job_counts = runtime.jobs.reattach()
     session_count = runtime.sessions.startup_reconcile()
+    # Markers of a previous run describe commands that ended with it.
+    shutil.rmtree(paths.execs_dir(), ignore_errors=True)
     log.info(
         "startup reconciliation: %s jobs, %d sessions from previous run",
         job_counts, session_count,
@@ -546,7 +549,7 @@ async def _amain(config: Config) -> int:
 
     # Dashboard security posture: say it loudly at startup.
     from . import dashauth as _dashauth
-    from .config import WILDCARD_BINDS as _WILDCARD_BINDS
+    from .config import is_wildcard_bind
 
     if _dashauth.password_is_configured():
         log.info(
@@ -555,7 +558,7 @@ async def _amain(config: Config) -> int:
             config.dashboard.session_idle_timeout_s,
             config.dashboard.session_absolute_timeout_s,
         )
-    elif config.dashboard.bind not in _WILDCARD_BINDS:
+    elif not is_wildcard_bind(config.dashboard.bind):
         if config.dashboard.allow_lan_no_password:
             log.warning(
                 "dashboard runs in the LEGACY passwordless mode on the "

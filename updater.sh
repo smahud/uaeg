@@ -344,8 +344,13 @@ detect_init_system() {
   # UAEG_OPENRC_INIT_DIR: test-harness override (default: the real path) -
   # the same escape hatch install.sh's write_openrc_unit provides.
   local orc_dir="${UAEG_OPENRC_INIT_DIR:-/etc/init.d}"
-  if command -v systemctl >/dev/null 2>&1 \
-     && systemctl list-unit-files 2>/dev/null | grep -q "^${SERVICE_NAME}\\.service"; then
+  local units=""
+  # Captured first: with `| grep -q` under pipefail, grep's early exit can
+  # SIGPIPE systemctl and turn a MATCH into "no service manager".
+  if command -v systemctl >/dev/null 2>&1; then
+    units="$(systemctl list-unit-files 2>/dev/null || true)"
+  fi
+  if grep -q "^${SERVICE_NAME}\\.service" <<<"$units"; then
     INIT_SYSTEM="systemd"
   elif command -v rc-service >/dev/null 2>&1 \
        && [[ -f "$orc_dir/${SERVICE_NAME}" ]]; then
@@ -374,11 +379,13 @@ svc_stop() {
   fi
   return 0
 }
+# The rollback ignores HUP/INT/TERM/PIPE, and ignored signals survive exec: a
+# daemon started by OpenRC from there would never react to them again.
 svc_start() {
   if [[ $NO_SERVICE -eq 0 ]]; then
     case "$INIT_SYSTEM" in
       systemd) systemctl start "$SERVICE_NAME" 2>/dev/null || true ;;
-      openrc)  rc-service "$SERVICE_NAME" start 2>/dev/null || true ;;
+      openrc)  ( trap - HUP INT TERM PIPE; rc-service "$SERVICE_NAME" start ) 2>/dev/null || true ;;
     esac
   fi
   return 0
@@ -387,7 +394,7 @@ svc_restart() {
   if [[ $NO_SERVICE -eq 0 ]]; then
     case "$INIT_SYSTEM" in
       systemd) systemctl restart "$SERVICE_NAME" 2>/dev/null || true ;;
-      openrc)  rc-service "$SERVICE_NAME" restart 2>/dev/null || true ;;
+      openrc)  ( trap - HUP INT TERM PIPE; rc-service "$SERVICE_NAME" restart ) 2>/dev/null || true ;;
     esac
   fi
   return 0
@@ -469,6 +476,13 @@ detect_installation() {
     fi
   fi
 
+  # A symlinked directory (e.g. /opt/uaeg moved to a larger disk) must be
+  # resolved: `cp -a <link>` stores only the LINK, so the "backup" would be
+  # the live tree itself and a rollback would restore nothing.
+  if [[ -L "$INSTALL_DIR" ]]; then INSTALL_DIR="$(readlink -f "$INSTALL_DIR")"; fi
+  if [[ -L "$DATA_DIR" ]]; then DATA_DIR="$(readlink -f "$DATA_DIR")"; fi
+  if [[ -L "$CONFIG_DIR" ]]; then CONFIG_DIR="$(readlink -f "$CONFIG_DIR")"; fi
+
   VENV_PYTHON="$INSTALL_DIR/.venv/bin/python"
   [[ -x "$VENV_PYTHON" ]] || VENV_PYTHON=""
 
@@ -479,10 +493,8 @@ detect_installation() {
   fi
 
   if [[ $HAS_SERVICE -eq 0 && $NO_SERVICE -eq 0 ]]; then
-    if command -v systemctl >/dev/null 2>&1 \
-       && systemctl list-unit-files 2>/dev/null | grep -q "^${SERVICE_NAME}\\.service"; then
-      HAS_SERVICE=1
-    fi
+    # detect_init_system already looked the unit up
+    if [[ "$INIT_SYSTEM" == "systemd" ]]; then HAS_SERVICE=1; fi
   fi
   if [[ $HAS_SERVICE -eq 0 && $NO_SERVICE -eq 0 ]]; then
     warn "no systemd unit or OpenRC init script for '${SERVICE_NAME}' detected - continuing without service management"
@@ -1149,6 +1161,12 @@ verify_staged_assets() {
     say "source verification: --source is operator-local code - manifest pin skipped"
     return 0
   fi
+  if [[ $OPT_MAIN -eq 1 ]]; then
+    # The manifest signs a RELEASE commit; main is by definition past it, so
+    # the pin could only ever fail with a false tampering message.
+    warn "source verification: --main is UNSIGNED development code (explicit opt-in) - no release pin applies"
+    return 0
+  fi
   python3 - "$manifest" "$SOURCE_DIR" "$TARGET_VERSION" <<'PY' || die "source verification FAILED
 The staged $TARGET_REF source does NOT match the signed release manifest.
 The git tag may have been moved, the remote is not the official repository,
@@ -1411,12 +1429,20 @@ check("database integrity (quick_check)", after.get("quick_check") == "ok",
 
 bc, ac = before.get("counts") or {}, after.get("counts") or {}
 check("key count not decreased",
-      bc.get("keys") is None or (ac.get("keys") is not None and ac["keys"] == bc["keys"]),
+      bc.get("keys") is None or (ac.get("keys") is not None and ac["keys"] >= bc["keys"]),
       f"before={bc.get('keys')} after={ac.get('keys')}")
+# The new server applies its documented retention (20 000 audit rows, finalized
+# jobs/sessions older than row_retention_days) while STARTING. Fewer history
+# rows are therefore normal; treating them as data loss rolled back healthy
+# upgrades on every busy installation. An unreadable table - or an emptied
+# audit log, which retention never produces - is still a failure.
 for t in ("jobs", "sessions", "exec_logs"):
-    check(f"{t} count not decreased",
-          bc.get(t) is None or (ac.get(t) is not None and ac[t] >= bc[t]),
-          f"before={bc.get(t)} after={ac.get(t)}")
+    b, a = bc.get(t), ac.get(t)
+    check(f"{t} table preserved",
+          b is None or (a is not None and not (t == "exec_logs" and b > 0 and a == 0)),
+          f"before={b} after={a}")
+    if b is not None and a is not None and a < b:
+        print(f"  note  {t}: {b} -> {a} rows (startup retention)")
 
 b_eff, a_eff = before.get("effective") or {}, after.get("effective") or {}
 for f in ("mcp_port", "dash_port", "dash_bind", "dash_tls", "allow_public",
@@ -1510,7 +1536,14 @@ perform_rollback() {
 
 on_exit() {
   local rc=$?
-  trap - EXIT INT TERM
+  # The rollback must run to completion: no second signal may cut it short,
+  # and with the terminal/pipe gone (SSH dropped) its first message must not
+  # kill it either - continue into a log file instead.
+  trap - EXIT
+  trap '' HUP INT TERM PIPE
+  if [[ $BACKUP_MADE -eq 1 ]] && ! { { echo; } 2>/dev/null && echo >&2; }; then
+    exec >>"$BACKUP_DIR/rollback.log" 2>&1 || true
+  fi
   [[ -n "$TMP_CLONE" && -d "$TMP_CLONE" ]] && rm -rf "$TMP_CLONE"
   if [[ $rc -ne 0 && "$MODE" == "upgrade" && $BACKUP_MADE -eq 1 \
         && $ROLLED_BACK -eq 0 ]]; then
@@ -1520,7 +1553,9 @@ on_exit() {
   exit "$rc"
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
 # ----------------------------------------------------------------------
@@ -1831,9 +1866,17 @@ If this is intentional: sudo bash upgrade.sh --version $TARGET_VERSION --allow-d
   local app_kb=0 data_kb=0
   [[ -d "$INSTALL_DIR" ]] && app_kb="$(du -sk "$INSTALL_DIR" 2>/dev/null | awk '{print $1}')"
   [[ -d "$DATA_DIR" ]] && data_kb="$(du -sk "$DATA_DIR" 2>/dev/null | awk '{print $1}')"
+  # Requirements are summed per MOUNT POINT: on the usual single-partition
+  # VPS every copy lands on the same disk, and checking each path on its own
+  # let an upgrade start that could neither finish nor be restored.
+  declare -A fs_need=()
+  local mnt=""
   check_fs_kb() {  # $1 = path on the filesystem, $2 = required kb, $3 = label
     [[ -e "$1" ]] || return 0   # not created yet: nothing to check
     local avail
+    mnt="$(df -Pk "$1" 2>/dev/null | awk 'NR==2{print $NF}')"
+    fs_need["${mnt:-$1}"]=$(( ${fs_need["${mnt:-$1}"]:-0} + $2 ))
+    set -- "$1" "${fs_need["${mnt:-$1}"]}" "$3"
     avail="$(df -Pk "$1" 2>/dev/null | awk 'NR==2{print $4}')"
     if [[ ! "$avail" =~ ^[0-9]+$ ]] || [[ "$avail" -lt "$2" ]]; then
       die "insufficient disk space on $3 ($1): need ~$(( $2 / 1024 )) MiB, available $(( ${avail:-0} / 1024 )) MiB"
@@ -1841,6 +1884,7 @@ If this is intentional: sudo bash upgrade.sh --version $TARGET_VERSION --allow-d
   }
   check_fs_kb "$BACKUP_ROOT" "$(( app_kb + data_kb + 51200 ))" "the backup filesystem"
   check_fs_kb "$INSTALL_DIR" "$(( app_kb * 2 + 51200 ))" "the install filesystem"
+  check_fs_kb "$DATA_DIR" "$data_kb" "the data filesystem (rollback copy)"
   check_fs_kb "${TMPDIR:-/tmp}" "102400" "the staging filesystem (/tmp)"
 
   # ---- concurrency lock (S11) ----------------------------------------
@@ -1854,7 +1898,7 @@ If this is intentional: sudo bash upgrade.sh --version $TARGET_VERSION --allow-d
   while IFS= read -r leftover; do
     warn "interrupted restore detected: $leftover"
     warn "verify its contents, then move it back manually or remove it"
-  done < <(ls -d "$DATA_DIR".restore-aside-* "$INSTALL_DIR".restore-aside-* 2>/dev/null || true)
+  done < <(ls -d "$DATA_DIR".restore-aside.* "$INSTALL_DIR".restore-aside.* 2>/dev/null || true)
 
   # ---- plan + confirm -------------------------------------------------------
   local n_keys

@@ -14,8 +14,8 @@ Windows (10/11) is **in preparation only** — see
 
 | Family | Distributions | Package manager | Init system | Firewall helper | Status |
 |--------|---------------|-----------------|-------------|-----------------|--------|
-| Debian | Debian 12/13, Ubuntu 22.04+, Mint, and other `ID_LIKE=debian` derivatives | apt-get | systemd | ufw | Full |
-| RHEL | RHEL 8/9/10, Rocky, AlmaLinux, CentOS Stream, Fedora, Amazon Linux, and other `ID_LIKE=rhel/fedora/centos` derivatives | dnf (yum fallback) | systemd | firewalld | Full |
+| Debian | Debian 12/13, Ubuntu 24.04+ (22.04 only with python3.11+ installed separately; it ships 3.10), Mint, and other `ID_LIKE=debian` derivatives | apt-get | systemd | ufw | Full |
+| RHEL | RHEL 9/10 (RHEL 8 ships OpenSSL 1.1.1; release verification needs >= 3.0), Rocky, AlmaLinux, CentOS Stream, Fedora, Amazon Linux, and other `ID_LIKE=rhel/fedora/centos` derivatives | dnf (yum fallback) | systemd | firewalld | Full |
 | Alpine | Alpine 3.19+ and derivatives | apk | OpenRC | — (manual hint) | Full (bash auto-installed) |
 | Windows | 10/11 (see [WINDOWS_SUPPORT.md](WINDOWS_SUPPORT.md)) | — | — | — | Preparation only |
 | Others | Arch, openSUSE, macOS, ... | — | — | — | Unsupported (installer asks for explicit confirmation) |
@@ -60,7 +60,7 @@ invoke a distro package manager:
 UAEG requires Python >= 3.11. The installer resolves the interpreter in
 this order:
 
-1. `python3` if it already satisfies >= 3.11 (Debian 12+, Ubuntu 22.04+,
+1. `python3` if it already satisfies >= 3.11 (Debian 12+, Ubuntu 24.04+,
    Alpine 3.19+, RHEL 10, Fedora);
 2. `python3.13` / `python3.12` / `python3.11` if one of them is already
    installed (RHEL 9 ships 3.9 as `python3` but offers 3.11/3.12 as

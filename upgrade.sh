@@ -255,7 +255,9 @@ cleanup() { rm -rf "$WORK"; }
 # the script with the workspace already deleted (later downloads fail
 # confusingly). INT/TERM must exit so the EXIT trap actually runs.
 trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 141' PIPE
 trap 'cleanup; exit 143' TERM
 
 # ----------------------------------------------------------------------

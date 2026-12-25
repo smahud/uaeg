@@ -14,6 +14,7 @@ Notes:
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -29,12 +30,42 @@ T = TypeVar("T")
 
 
 def _locked(fn: Callable[..., T]) -> Callable[..., T]:
-    """Serialize database access across the event loop and worker threads."""
+    """Serialize database access across the event loop and worker threads.
+
+    A failing write (disk full, lock timeout) must not leave its transaction
+    open: it would keep the write lock, and the NEXT successful commit would
+    silently persist the half-done change (e.g. a job row whose process was
+    already killed). Every failure is therefore rolled back here.
+    """
     @functools.wraps(fn)
     def wrapper(self: "Store", *args, **kwargs):
         with self._lock:
-            return fn(self, *args, **kwargs)
+            try:
+                return fn(self, *args, **kwargs)
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    if self._db.in_transaction:
+                        self._db.rollback()
+                raise
     return wrapper
+
+
+#: Persisted command text is bounded (requests may carry up to 8 MiB, and the
+#: audit log keeps 20 000 rows). Longer commands keep their head + a marker.
+MAX_STORED_COMMAND_CHARS = 65_536
+
+
+def _stored_command(command: str) -> str:
+    """Redact, THEN bound (cutting first could split a secret's pattern)."""
+    command = security.redact_secrets(command)
+    if len(command) > MAX_STORED_COMMAND_CHARS:
+        total = len(command)
+        command = (
+            command[:MAX_STORED_COMMAND_CHARS]
+            + f"... [truncated by UAEG: {total} chars total]"
+        )
+    return command
+
 
 SCHEMA_VERSION = 1
 
@@ -278,7 +309,7 @@ class Store:
     ) -> None:
         # Command text is persisted (dashboard/CLI display); embedded
         # secrets are masked before storage (PRD section 13).
-        command = security.redact_secrets(command)
+        command = _stored_command(command)
         self._db.execute(
             "INSERT INTO jobs(job_id, key_id, key_name, command, cwd, status, pid, started_at)"
             " VALUES(?,?,?,?,?, 'running', ?, ?)",
@@ -309,9 +340,16 @@ class Store:
         return dict(row) if row else None
 
     @_locked
-    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_jobs(
+        self, limit: int = 50, owner_key_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Newest jobs first. ``owner_key_id`` filters BEFORE the limit, so
+        another key's activity can never push the caller's jobs off the page
+        (NULL-key rows are operator artifacts, visible to everyone)."""
         rows = self._db.execute(
-            "SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?", (limit,)
+            "SELECT * FROM jobs WHERE ? IS NULL OR key_id IS NULL OR key_id = ? "
+            "ORDER BY started_at DESC LIMIT ?",
+            (owner_key_id, owner_key_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -333,7 +371,7 @@ class Store:
         key_id: str | None,
         key_name: str | None,
     ) -> None:
-        command = security.redact_secrets(command)
+        command = _stored_command(command)
         self._db.execute(
             "INSERT INTO sessions(session_id, key_id, key_name, command, cwd, status,"
             " pid, created_at, last_activity) VALUES(?,?,?,?,?, 'open', ?, ?, ?)",
@@ -419,7 +457,7 @@ class Store:
         # audit trail, the dashboard or the journal (PRD section 13).
         meta = dict(meta or {})
         if isinstance(meta.get("command"), str):
-            meta["command"] = security.redact_secrets(meta["command"])
+            meta["command"] = _stored_command(meta["command"])
         if output_preview:
             output_preview = security.redact_secrets(output_preview)
         self._db.execute(

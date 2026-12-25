@@ -55,6 +55,12 @@ _API_KEY_HEADERS = ("x-api-key", "api-key")
 #: Query-string parameter names (in priority order) that may carry the key.
 _KEY_QUERY_PARAMS = ("key", "api_key", "apikey", "token")
 
+#: Upper bound on candidate tokens per request. Each candidate costs a hash
+#: plus a database lookup BEFORE authentication, so an unauthenticated query
+#: string full of ``key=`` parameters must not buy thousands of lookups.
+#: Real clients present one credential (Basic auth contributes two).
+MAX_CANDIDATE_TOKENS = 8
+
 
 def _header_value(headers: Any, name: str) -> str | None:
     """Case-insensitive single header lookup (dict or starlette Headers)."""
@@ -191,6 +197,8 @@ def candidate_tokens(headers: Any, query_string: str | bytes | None = None) -> l
         if token and token not in seen:
             seen.add(token)
             out.append(token)
+            if len(out) >= MAX_CANDIDATE_TOKENS:
+                break
     return out
 
 

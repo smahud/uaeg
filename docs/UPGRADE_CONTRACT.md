@@ -136,8 +136,10 @@ Setelah upgrade, script **membuktikan** (dan mencatat di `RECORD.json`):
    *smoke test* — server dinyalakan sesaat lalu dimatikan);
 3. **agent keys identik** — himpunan `(key_id, status)` sebelum == sesudah;
 4. integritas database `PRAGMA quick_check` = `ok`;
-5. jumlah baris `jobs`/`sessions`/`exec_logs` tidak berkurang, `keys` sama
-   persis;
+5. tabel `jobs`/`sessions`/`exec_logs` tetap terbaca (jumlah baris boleh
+   berkurang karena retensi berjalan saat server baru start - dicatat sebagai
+   *note*; `exec_logs` yang menjadi kosong = gagal), dan jumlah `keys` tidak
+   berkurang;
 6. **konfigurasi efektif tidak berubah** (port, bind, TLS, public_host);
 7. password dashboard tetap terkonfigurasi (jika sebelumnya ada) dan halaman
    dashboard menjawab 200/302.

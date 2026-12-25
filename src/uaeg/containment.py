@@ -4,8 +4,9 @@ Revoking a key must not leave that key's running work behind: an agent whose
 key was revoked because of compromise must not keep interactive shells or
 background jobs running on the host. These helpers terminate:
 
-- live PTY sessions belonging to the key, and
-- running background jobs belonging to the key,
+- live PTY sessions belonging to the key,
+- running background jobs belonging to the key, and
+- in-flight synchronous commands belonging to the key,
 
 either from INSIDE the server process (dashboard: graceful, closes PTY
 master fds via SessionManager/JobManager) or from OUTSIDE (CLI: direct
@@ -203,6 +204,43 @@ def _session_stamp_dir(session_id: str) -> Path:
     return paths.sessions_dir() / session_id
 
 
+def exec_marker(key_id: str, pid: int, pid_start: int) -> Path:
+    """Marker path of one in-flight synchronous command (written by the
+    server while the command runs; see runtime._SyncExec)."""
+    from . import paths
+
+    return paths.execs_dir() / key_id / f"{pid}.{pid_start}.{_boot_id()}"
+
+
+def _kill_sync_execs(key_id: str) -> int:
+    """SIGKILL the key's in-flight synchronous commands (out of process).
+
+    Same strict rule as everywhere: the marker must match the current boot
+    AND the live process's start time, otherwise nothing is signalled.
+    """
+    from . import paths
+
+    killed = 0
+    try:
+        markers = list((paths.execs_dir() / key_id).iterdir())
+    except OSError:
+        return 0
+    for marker in markers:
+        pid_s, _, rest = marker.name.partition(".")
+        start_s, _, boot = rest.partition(".")
+        if not (pid_s.isdigit() and start_s.isdigit()) or boot != _boot_id():
+            continue
+        pid = int(pid_s)
+        if _proc_start_time(pid) != int(start_s):
+            continue
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            killed += 1
+        except OSError:
+            pass
+    return killed
+
+
 def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
     """Out-of-server containment (CLI path): signal the process groups of
     every live session/job owned by the key and persist final statuses.
@@ -287,14 +325,18 @@ def terminate_key_processes(store: Store, key_id: str) -> dict[str, Any]:
                 store.update_job(job_id, status, exit_code=code, finished=True)
         terminated_jobs += 1
 
-    if terminated_sessions or terminated_jobs:
+    sync_killed = _kill_sync_execs(key_id)
+
+    if terminated_sessions or terminated_jobs or sync_killed:
         log.warning(
-            "containment for key %s: terminated %d session(s), %d job(s)",
-            key_id, terminated_sessions, terminated_jobs,
+            "containment for key %s: terminated %d session(s), %d job(s), "
+            "%d in-flight command(s)",
+            key_id, terminated_sessions, terminated_jobs, sync_killed,
         )
     return {
         "terminated_sessions": terminated_sessions,
         "terminated_jobs": terminated_jobs,
+        "terminated_sync_execs": sync_killed,
     }
 
 

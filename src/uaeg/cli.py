@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import ssl
 import sys
 import urllib.error
@@ -31,7 +32,7 @@ import urllib.request
 from typing import TYPE_CHECKING, Any
 
 from . import __version__, paths, security
-from .config import Config, ConfigError, PERMISSION_MODES
+from .config import Config, ConfigError, PERMISSION_MODES, is_wildcard_bind
 
 if TYPE_CHECKING:  # pragma: no cover - import-time typing only
     from .netinfo import NetInfo
@@ -281,7 +282,8 @@ def cmd_keys(args: argparse.Namespace) -> int:
             result = _containment.terminate_key_processes(store, args.key_id)
             print(
                 f"  containment: terminated {result['terminated_sessions']} "
-                f"session(s), {result['terminated_jobs']} background job(s)"
+                f"session(s), {result['terminated_jobs']} background job(s), "
+                f"{result['terminated_sync_execs']} in-flight command(s)"
             )
         return 0
     if action == "rotate":
@@ -707,7 +709,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if probe != cfg.mcp.bind:
         mcp_detail += f" (probed via {probe})"
     check("MCP listener", _port_listening(probe, cfg.mcp.port), mcp_detail)
-    if cfg.mcp.bind in ("0.0.0.0", "::", "*"):
+    if is_wildcard_bind(cfg.mcp.bind):
         note(
             "MCP listener is bound to ALL interfaces (public): any holder "
             "of a valid agent key can reach shell execution. Keep keys "
@@ -821,8 +823,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # dashboard authentication
     from . import dashauth
-    from .config import WILDCARD_BINDS
-
     try:
         pw_ok = dashauth.password_is_configured()
     except Exception:  # noqa: BLE001
@@ -835,7 +835,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         note(f"stored password file is unreadable: {exc}")
     except Exception:  # noqa: BLE001
         pw_readable = pw_ok
-    if cfg.dashboard.bind in WILDCARD_BINDS:
+    if is_wildcard_bind(cfg.dashboard.bind):
         check(
             "dashboard auth",
             pw_ok and pw_readable and cfg.dashboard.tls,
@@ -1558,6 +1558,11 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except (sqlite3.Error, PermissionError) as exc:
+        print(f"error: {exc} (data directory: {paths.data_dir()})", file=sys.stderr)
+        if os.geteuid() != 0:
+            print("hint: run it as root (sudo uaeg ...)", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 

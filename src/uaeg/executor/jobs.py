@@ -35,6 +35,7 @@ from typing import Any
 
 from .. import paths, security as _security
 from ..db import Store
+from .textpage import decode_page
 
 log = logging.getLogger("uaeg.jobs")
 
@@ -151,7 +152,7 @@ def _dir_stamp(path: Path, row: dict[str, Any] | None) -> float:
     """Sort key for retention: DB started_at when known, else dir mtime."""
     if row and row.get("started_at"):
         try:
-            return float(str(row["started_at"])[:19].replace("-", "").replace("T", ""))
+            return datetime.fromisoformat(str(row["started_at"])).timestamp()
         except ValueError:
             pass
     try:
@@ -465,9 +466,9 @@ class JobManager:
                     start_new_session=True,
                     close_fds=True,
                 )
-        except OSError as exc:
-            out_f.close()
-            err_f.close()
+        except (OSError, ValueError) as exc:
+            # ValueError: NUL byte in the command/env or an illegal env name.
+            _rmtree_quiet(job_dir)  # nothing ran - leave no debris behind
             raise JobError(f"failed to spawn background job: {exc}") from exc
         finally:
             # The child inherited its own descriptors; drop ours.
@@ -511,7 +512,12 @@ class JobManager:
         # rows; revocation sets status='revoked') - synthetic/operator-level
         # ids therefore keep the historical behavior.
         if key_id is not None:
-            row = self.store.get_key(key_id)
+            try:
+                row = self.store.get_key(key_id)
+            except Exception:  # noqa: BLE001 - the job is recorded and MUST
+                # get its watcher below; raising here would orphan it.
+                log.exception("job %s: revocation re-check failed", job_id)
+                row = None
             if row is not None and row.get("status") != "active":
                 log.warning(
                     "job %s: key %s was revoked during job creation - "
@@ -592,12 +598,7 @@ class JobManager:
     def list(
         self, limit: int = 50, owner_key_id: str | None = None
     ) -> list[dict[str, Any]]:
-        jobs = self.store.list_jobs(limit=limit)
-        if owner_key_id is not None:
-            jobs = [
-                j for j in jobs if j.get("key_id") is None or j.get("key_id") == owner_key_id
-            ]
-        return jobs
+        return self.store.list_jobs(limit=limit, owner_key_id=owner_key_id)
 
     def output(
         self,
@@ -627,6 +628,10 @@ class JobManager:
         with open(path, "rb") as fh:
             fh.seek(offset)
             data = fh.read(limit)
+        text, consumed = decode_page(
+            data, limit,
+            more_expected=offset + len(data) < size or job["status"] == "running",
+        )
         # C4: surface on-disk truncation recorded by the shim (a runaway
         # command had its output capped at exec.max_job_output_bytes).
         truncated = False
@@ -637,8 +642,8 @@ class JobManager:
         return {
             "job_id": job_id,
             "stream": stream,
-            "data": data.decode("utf-8", errors="replace"),
-            "offset": offset + len(data),
+            "data": text,
+            "offset": offset + consumed,
             "available": size,
             "truncated_on_disk": truncated,
             "status": job["status"],
@@ -733,8 +738,8 @@ class JobManager:
             try:
                 await self.cancel(job["job_id"])
                 count += 1
-            except JobError:
-                pass
+            except Exception:  # noqa: BLE001 - containment must reach EVERY job
+                log.exception("containment: could not cancel job %s", job["job_id"])
         return count
 
     # ------------------------------------------------------------------
@@ -947,8 +952,12 @@ class JobManager:
                     for entry in jobs_dir.iterdir()
                     if entry.is_dir()
                     and (
-                        (row := by_id.get(entry.name)) is None
-                        or row["status"] != "running"
+                        row["status"] != "running"
+                        if (row := by_id.get(entry.name)) is not None
+                        # Unknown to the row snapshot: old debris - or a job
+                        # spawned while this pass runs. Never delete the
+                        # latter's live output.
+                        else now - _dir_stamp(entry, None) > 3600
                     )
                 ),
             )

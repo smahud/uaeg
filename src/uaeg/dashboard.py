@@ -24,6 +24,7 @@ import ipaddress
 import json
 import logging
 import platform
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -33,7 +34,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from . import __version__, dashauth, paths, security
-from .config import PERMISSION_MODES, ConfigError
+from .config import PERMISSION_MODES, Config, ConfigError
 from .dashboard_ui import LOGIN_TEMPLATE, TEMPLATE
 from .executor.pty import SessionError
 from .runtime import Runtime
@@ -122,11 +123,40 @@ def _origin_allowed(origin: str | None, host: str | None) -> bool:
     return bool(host) and origin_host == host.lower()
 
 
+def _host_is_trusted(host: str | None, runtime: Runtime) -> bool:
+    """DNS-rebinding guard for the passwordless mode.
+
+    A rebinding page reaches this listener under the ATTACKER'S domain, so
+    its Origin and Host agree and the Origin check alone lets it through.
+    IP literals cannot be rebound; names must be this server's own.
+    """
+    if not host:
+        return True  # HTTP/1.0 tooling; browsers always send Host
+    from urllib.parse import urlsplit
+
+    try:
+        name = (urlsplit(f"//{host}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return name in {
+        "localhost",
+        platform.node().lower(),
+        runtime.config.public_host.lower(),
+        runtime.config.dashboard.bind.lower(),
+    }
+
+
 # ----------------------------------------------------------------------
 # Shared per-app auth context
 # ----------------------------------------------------------------------
 class _AuthContext:
     def __init__(self, runtime: Runtime):
+        self.runtime = runtime
         self.passwords = dashauth.PasswordManager()
         self.sessions = dashauth.SessionStore(
             idle_timeout_s=runtime.config.dashboard.session_idle_timeout_s,
@@ -170,9 +200,9 @@ class _DashAuthMiddleware:
             # methods must reject a DISALLOWED Origin. A browser-initiated
             # cross-site POST/fetch always carries an Origin header, so this
             # blocks cross-site form/fetch attacks (revoke/rotate keys,
-            # terminate sessions) and DNS rebinding against the private
-            # bind, while non-browser clients without an Origin header
-            # (curl, the CLI, tests) keep working exactly as before.
+            # terminate sessions), while non-browser clients without an
+            # Origin header (curl, the CLI, tests) keep working exactly as
+            # before. DNS rebinding is stopped by the Host check below it.
             method = scope.get("method", "GET").upper()
             legacy_headers = {
                 k.decode("latin-1").lower(): v.decode("latin-1")
@@ -186,6 +216,16 @@ class _DashAuthMiddleware:
                 )
             ):
                 await _send_json(send, 403, {"error": "request origin not allowed"})
+                return
+            if not _host_is_trusted(legacy_headers.get("host"), self.auth.runtime):
+                await _send_json(
+                    send, 403,
+                    {
+                        "error": "unknown Host name for a dashboard without a "
+                        "password: open it by IP address, localhost or "
+                        "public_host, or run 'sudo uaeg pass' to enable login"
+                    },
+                )
                 return
             await self.app(scope, receive, send)
             return
@@ -388,7 +428,10 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
         resp.set_cookie(
             dashauth.SESSION_COOKIE,
             session.token,
-            max_age=int(auth.sessions.idle_timeout_s),
+            # The cookie is issued once, so it must live for the ABSOLUTE
+            # lifetime; the server enforces the idle timeout per request.
+            # (With the idle value, active operators were logged out too.)
+            max_age=int(auth.sessions.absolute_timeout_s),
             httponly=True,
             samesite="lax",
             secure=secure,
@@ -597,11 +640,17 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
             p = p.strip()
             if p and p not in cleaned:
                 cleaned.append(p)
-        runtime.config.exec.restricted_paths = cleaned
         try:
-            runtime.config.save()
-        except OSError as exc:
+            # Change ONLY this field of the file on disk: writing back the
+            # copy loaded at startup silently reverted every `uaeg config
+            # set` made since then.
+            path = paths.config_path()
+            on_disk = Config.load(path) if path.exists() else runtime.config
+            exec_cfg = replace(on_disk.exec, restricted_paths=cleaned)
+            on_disk.with_updates(exec=exec_cfg).save(path)
+        except (OSError, ConfigError) as exc:
             return _err(f"failed to persist config: {exc}", 500)
+        runtime.config.exec.restricted_paths = cleaned
         log.info("advisory restricted paths updated: %s", cleaned)
         return _json_ok(_permissions_payload())
 
@@ -623,6 +672,7 @@ def build_dashboard_asgi_app(runtime: Runtime) -> Starlette:
         live = []
         for s in runtime.sessions.list():
             entry = dict(s)
+            entry["command"] = security.redact_secrets(entry.get("command"))
             try:
                 session = runtime.sessions.get(s["session_id"])
                 entry["preview_tail"] = security.redact_secrets(

@@ -76,7 +76,7 @@ async def _asgi_call(app, path: str, client_ip: str) -> int:
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
         "method": "GET", "path": path, "raw_path": path.encode(),
-        "query_string": b"", "headers": [(b"host", b"t")],
+        "query_string": b"", "headers": [(b"host", b"localhost")],
         "client": (client_ip, 51234), "server": ("127.0.0.1", 80),
     }
     status = {}
